@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
-use tauri::Emitter;
 
 pub(crate) const EVENT_NAME: &str = "craft-essence-enhancement-automation-status";
 const SCREEN_NAME: &str = "CraftEssenceEnhancement";
@@ -335,7 +334,7 @@ pub struct CraftEssenceEnhancementRunner {
     sidecar: Option<SidecarClient>,
     sidecar_cache: Option<Arc<Mutex<Option<SidecarClient>>>>,
     touch: Box<dyn TouchBackend>,
-    app_handle: tauri::AppHandle,
+    app_handle: crate::ProfileApp,
     state: Arc<Mutex<CraftEssenceEnhancementRunnerState>>,
     cancel: Arc<AtomicBool>,
     screen_w: u32,
@@ -403,14 +402,14 @@ impl CraftEssenceEnhancementRunner {
     pub fn new(
         adb: Adb,
         sidecar: SidecarClient,
-        app_handle: tauri::AppHandle,
+        app_handle: crate::ProfileApp,
         state: Arc<Mutex<CraftEssenceEnhancementRunnerState>>,
         cancel: Arc<AtomicBool>,
         screen_size: (u32, u32),
         sidecar_cache: Option<Arc<Mutex<Option<SidecarClient>>>>,
         mode: CraftEssenceEnhancementMode,
     ) -> Self {
-        let touch = touch::build(&adb, &app_handle, screen_size);
+        let touch = touch::build(&adb, &sidecar, &app_handle, screen_size);
         Self {
             sidecar: Some(sidecar),
             sidecar_cache,

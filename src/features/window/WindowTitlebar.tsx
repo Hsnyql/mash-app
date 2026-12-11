@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Button, Dialog, DropdownMenu, Flex, Text } from "@radix-ui/themes";
 import { Cross1Icon, HamburgerMenuIcon, MinusIcon, SquareIcon, CopyIcon } from "@radix-ui/react-icons";
-import { emit, invoke, listen } from "../../tauri";
+import { emit, invoke, listen, listenWindowResize } from "../../tauri";
 import type { WindowChrome, WindowChromeAction } from "../../types/windowChrome";
 import appIcon from "../../../src-tauri/icons/32x32.png";
 
@@ -22,15 +22,19 @@ export function WindowTitlebar({ ready }: { ready: boolean }) {
     void invoke<WindowChrome>("get_window_chrome")
       .then((next) => { if (current === request.current) setChrome(next); })
       .catch((err: unknown) => console.error("Failed to load window chrome", err));
-    const unlisten = listen("tauri://resize", () => {
+    const unlisten = listenWindowResize(() => {
       void refresh().catch((err: unknown) => console.error("Failed to refresh window chrome", err));
     }).catch((err: unknown) => {
       console.error("Failed to listen for window resize", err);
       return () => {};
     });
+    const unlistenProfile = listen("profile-changed", () => {
+      void refresh().catch((err: unknown) => console.error("Failed to refresh window title", err));
+    }).catch(() => () => {});
     return () => {
       request.current += 1;
       void unlisten.then((stop) => stop());
+      void unlistenProfile.then((stop) => stop());
     };
   }, [refresh]);
 
@@ -68,7 +72,9 @@ export function WindowTitlebar({ ready }: { ready: boolean }) {
             </button>
           </DropdownMenu.Trigger>
           <DropdownMenu.Content size="1" align="end">
+            <DropdownMenu.Item disabled={!ready} onSelect={() => run(() => emit("packet-capture-requested"))}>抓包…</DropdownMenu.Item>
             <DropdownMenu.Item disabled={!ready} onSelect={() => run(() => emit("save-adb-screenshot-requested"))}>截图…</DropdownMenu.Item>
+            <DropdownMenu.Item disabled={!ready} onSelect={() => run(() => emit("device-resolution-requested"))}>重置设备分辨率…</DropdownMenu.Item>
             <DropdownMenu.Item disabled={!ready} onSelect={() => run(() => emit("self-check-requested"))}>自检…</DropdownMenu.Item>
             <DropdownMenu.Item disabled={!ready} onSelect={() => run(() => emit("resource-manager-requested"))}>资源管理…</DropdownMenu.Item>
             <DropdownMenu.Separator />

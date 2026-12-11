@@ -188,6 +188,42 @@ pub struct FindRankUpQuestRowsResult {
     pub diagnostics: RankUpQuestDiagnostics,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InterludeRowKind {
+    QuickLink,
+    Quest,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InterludeIdentity {
+    pub portrait: [u32; 4],
+    pub title: [u32; 4],
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InterludeRow {
+    pub candidate_id: String,
+    pub region: NormRect,
+    pub kind: InterludeRowKind,
+    #[serde(skip_serializing)]
+    pub identity: InterludeIdentity,
+    pub restricted: bool,
+    pub actionable: bool,
+    #[serde(skip_serializing)]
+    pub progress: Option<u8>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InterludeRows {
+    pub rows: Vec<InterludeRow>,
+    pub at_top: bool,
+    pub at_bottom: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrderChangeSelectionProbe {
@@ -492,6 +528,30 @@ pub struct CommandCardMatch {
     pub support_icon_score: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub support_icon_region: Option<NormRect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_code: Option<CommandCodeMatch>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CommandCodeMatch {
+    pub id: u32,
+    pub score: f64,
+    pub region: NormRect,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct CommandCodeTemplates {
+    pub(crate) directory: std::path::PathBuf,
+    pub(crate) ids: Vec<u32>,
+    pub(crate) revision: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CommandCardRead {
+    pub(crate) cards: Vec<CommandCardMatch>,
+    #[serde(default)]
+    pub(crate) loaded_command_code_ids: Vec<u32>,
 }
 
 /// Result of NP-readiness detection for a single Noble Phantasm card slot.
@@ -770,28 +830,16 @@ pub struct SupportDiagnostics {
     #[serde(default)]
     pub confirm_button_anchors: Vec<NormRect>,
     /// Whether at least one Grand servant ("冠位从者") row is currently
-    /// visible. The sidecar probes for the gold-on-blue ribbon at a
-    /// fixed offset next to each `confirm_button_anchors` entry rather
-    /// than scanning the whole avatar column, which used to false-match
-    /// other gold-on-blue chrome and either kept the runner scrolling
-    /// past an exhausted Grand section or stopped scrolling too early
-    /// on a still-full one. `None` means the active server's template
-    /// bundle doesn't ship the ribbon (e.g. JP), so callers should fall
-    /// back to the scroll-bar end indicator.
+    /// visible. The sidecar probes for the red craft-essence icon above
+    /// the three CE slots, at a fixed offset from each confirm button.
+    /// None means no probe result; callers fall back to the scrollbar.
     #[serde(default)]
     pub is_grand_section_visible: Option<bool>,
-    /// Per-anchor TM_CCOEFF_NORMED scores for the "冠位从者" ribbon
-    /// probe, aligned 1-1 with `confirm_button_anchors`. Each entry
-    /// is the max score within that row's badge ROI, or `None` when
-    /// the ROI clipped past the frame edge / the template is
-    /// unavailable. The debug overlay colours each row's box based
-    /// on whether its score cleared the sidecar's match threshold
-    /// (currently 0.65) — the aggregate `is_grand_section_visible`
-    /// just collapses these to an "any hit" bool and loses the
-    /// per-row breakdown the operator needs to spot a non-Grand row
-    /// drawn green by a single global flag.
+    /// Per-row red craft-essence icon scores, aligned with
+    /// `confirm_button_anchors`. None means the ROI clipped past the
+    /// frame edge. The sidecar classifies scores >= 0.80 as Grand.
     #[serde(default)]
-    pub grand_ribbon_anchor_scores: Vec<Option<f64>>,
+    pub grand_icon_anchor_scores: Vec<Option<f64>>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -808,8 +856,13 @@ pub struct FindSupportsResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum Screen {
     RankUpQuest,
+    InterludeList,
+    InterludeMap,
+    InterludeStory,
+    InterludeCompletion,
     TeamConfirm,
     TeamChange,
+    OwnedGrandCePopup,
     SupportSelect,
     ServantSelect,
     Battle,
@@ -834,6 +887,7 @@ pub(super) const BATTLE_DETECTION_SCREENS: &[&str] = &[
     "RankUpQuest",
     "TeamConfirm",
     "TeamChange",
+    "OwnedGrandCePopup",
     "SupportSelect",
     "ServantSelect",
     "Battle",
@@ -854,8 +908,13 @@ impl std::fmt::Display for Screen {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::RankUpQuest => write!(f, "RankUpQuest"),
+            Self::InterludeList => write!(f, "InterludeList"),
+            Self::InterludeMap => write!(f, "InterludeMap"),
+            Self::InterludeStory => write!(f, "InterludeStory"),
+            Self::InterludeCompletion => write!(f, "InterludeCompletion"),
             Self::TeamConfirm => write!(f, "TeamConfirm"),
             Self::TeamChange => write!(f, "TeamChange"),
+            Self::OwnedGrandCePopup => write!(f, "OwnedGrandCePopup"),
             Self::SupportSelect => write!(f, "SupportSelect"),
             Self::ServantSelect => write!(f, "ServantSelect"),
             Self::Battle => write!(f, "Battle"),
@@ -877,8 +936,13 @@ impl FromStr for Screen {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let screen = match s {
             "RankUpQuest" => Self::RankUpQuest,
+            "InterludeList" => Self::InterludeList,
+            "InterludeMap" => Self::InterludeMap,
+            "InterludeStory" => Self::InterludeStory,
+            "InterludeCompletion" => Self::InterludeCompletion,
             "TeamConfirm" => Self::TeamConfirm,
             "TeamChange" => Self::TeamChange,
+            "OwnedGrandCePopup" => Self::OwnedGrandCePopup,
             "SupportSelect" => Self::SupportSelect,
             "ServantSelect" => Self::ServantSelect,
             "Battle" => Self::Battle,

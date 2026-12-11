@@ -1,23 +1,18 @@
 import { PageHeader } from "../../components/common/PageHeader";
 import { TaskActionButton } from "../../components/common/TaskActionButton";
 import { StopAfterRoundButton } from "../../components/common/StopAfterRoundButton";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import {
   AlertDialog,
   Box,
   Button,
   CheckboxCards,
-  Dialog,
   Flex,
-  IconButton,
-  Switch,
   Text,
   TextField,
 } from "@radix-ui/themes";
-import { invoke, listen } from "../../tauri";
+import { invoke } from "../../tauri";
 import {
-  Cross1Icon,
-  GearIcon,
   MinusIcon,
   PlusIcon,
 } from "@radix-ui/react-icons";
@@ -44,16 +39,8 @@ import {
   grandClassDefinition,
   validateGrandServants as grandServantsAreValid,
 } from "../advanced/grandClassModel";
-import { isAutomationTerminal, type AutomationStatus } from "../../types/automation";
-import type { BattleRunStatus } from "../../types/battleRunStatus";
+import { isBattleRunActive, type BattleRunStatus } from "../../types/battleRunStatus";
 import { buildProjectRunConfig } from "./projectRunConfig";
-
-interface AutomationEvent {
-  state: string;
-  status: AutomationStatus;
-  currentScreen: string;
-  message: string;
-}
 
 const AP_RECOVERY_OPTIONS: {
   value: BattleApRecoveryItem;
@@ -103,7 +90,6 @@ const UNLIMITED_AP_RECOVERY_LIMITS: BattleApRecoveryLimits = {
 const MAX_AP_RECOVERY_LIMIT = 4_294_967_295;
 const AP_RECOVERY_HELP_TEXT =
   "选中恢复道具后默认为无限使用；点击无限图标可设置本次运行的使用数量。某种道具达到上限后会继续尝试其他已选道具，全部达到上限后停止。";
-const DEFAULT_FIVE_STAR_CE_DROP_TARGET_COUNT = 1;
 
 interface BattlePageProps {
   projects: Project[];
@@ -128,6 +114,8 @@ interface BattlePageProps {
   onReorderProjectGroups: (groupIds: string[]) => Promise<void>;
   onReorderProjectsInGroup: (groupId: string | null, projectIds: string[]) => Promise<void>;
   onOpenProjectSettings: () => void;
+  beforeShare?: (projectId: string) => Promise<void>;
+  onFormationImported?: (project: Project) => void;
   onUpdateProject: (project: Project) => Promise<void>;
   onBack: () => void;
   onOpenHome?: () => void;
@@ -192,225 +180,6 @@ function projectDraftFromProject(project: Project): BattleProjectDraft {
   };
 }
 
-function normalizeFiveStarCeDropTargetCount(value: unknown) {
-  return typeof value === "number" && Number.isInteger(value) && value > 0
-    ? value
-    : DEFAULT_FIVE_STAR_CE_DROP_TARGET_COUNT;
-}
-
-function projectStopsOnFiveStarCeDrop(project: Project | null | undefined) {
-  return project?.recognitionSettings?.stopOnFiveStarCeDrop === true;
-}
-
-function projectFiveStarCeDropTargetCount(project: Project | null | undefined) {
-  return normalizeFiveStarCeDropTargetCount(
-    project?.recognitionSettings?.fiveStarCeDropTargetCount
-  );
-}
-
-function recognitionSettingsFiveStarCeDropTargetCount(
-  settings: Project["recognitionSettings"]
-) {
-  return normalizeFiveStarCeDropTargetCount(settings?.fiveStarCeDropTargetCount);
-}
-
-interface BattleAdvancedSettingsDialogProps {
-  open: boolean;
-  project: Project | null;
-  disabled: boolean;
-  onOpenChange: (open: boolean) => void;
-  onUpdateProject: (updater: (project: Project) => Project) => void;
-}
-
-function BattleAdvancedSettingsDialog({
-  open,
-  project,
-  disabled,
-  onOpenChange,
-  onUpdateProject,
-}: BattleAdvancedSettingsDialogProps) {
-  const stopOnFiveStarCeDrop = projectStopsOnFiveStarCeDrop(project);
-  const targetCount = projectFiveStarCeDropTargetCount(project);
-
-  const updateRecognitionSettings = useCallback(
-    (
-      updater: (
-        settings: NonNullable<Project["recognitionSettings"]>
-      ) => Project["recognitionSettings"]
-    ) => {
-      if (!project || disabled) return;
-      onUpdateProject((current) => ({
-        ...current,
-        recognitionSettings: updater(current.recognitionSettings ?? {}),
-      }));
-    },
-    [disabled, onUpdateProject, project]
-  );
-
-  const setStopOnFiveStarCeDrop = useCallback(
-    (value: boolean) => {
-      updateRecognitionSettings((settings) => ({
-        ...settings,
-        stopOnFiveStarCeDrop: value,
-        fiveStarCeDropTargetCount: recognitionSettingsFiveStarCeDropTargetCount(settings),
-      }));
-    },
-    [updateRecognitionSettings]
-  );
-
-  const setTargetCount = useCallback(
-    (value: number) => {
-      const nextValue = normalizeFiveStarCeDropTargetCount(value);
-      updateRecognitionSettings((settings) => ({
-        ...settings,
-        fiveStarCeDropTargetCount: nextValue,
-      }));
-    },
-    [updateRecognitionSettings]
-  );
-
-  return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
-      <Dialog.Content className="settings-dialog">
-        <Flex className="settings-shell">
-          <Flex asChild direction="column" className="settings-nav">
-            <nav aria-label="高级设置导航">
-              <Box className="settings-nav-title">
-                <Dialog.Title size="4">高级设置</Dialog.Title>
-              </Box>
-              <Flex direction="column" gap="4">
-                <Flex direction="column" gap="3" className="settings-nav-group">
-                  <Text size="1" weight="bold" color="gray" className="settings-nav-group-label">
-                    战斗
-                  </Text>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    color="gray"
-                    data-active="true"
-                    aria-current="page"
-                    className="settings-nav-button"
-                  >
-                    <GearIcon width={15} height={15} />
-                    <Text size="2" weight="medium">
-                      战利品掉落
-                    </Text>
-                  </Button>
-                </Flex>
-              </Flex>
-            </nav>
-          </Flex>
-
-          <Flex direction="column" className="settings-content">
-            <Flex align="center" className="settings-content-header">
-              <Flex align="center" className="settings-content-header-inner">
-                <Text size="5" weight="bold">
-                  战利品掉落
-                </Text>
-              </Flex>
-              <Dialog.Close>
-                <IconButton type="button" variant="ghost" color="gray" aria-label="关闭高级设置">
-                  <Cross1Icon width={15} height={15} />
-                </IconButton>
-              </Dialog.Close>
-            </Flex>
-
-            <Box className="settings-content-scroll">
-              <Box className="settings-content-body">
-                <Box className="settings-section-panel">
-                  <Flex direction="column" gap="4" className="recognition-setting-block">
-                    <Flex
-                      align="start"
-                      justify="between"
-                      gap="4"
-                      wrap="wrap"
-                      className="basic-setting-row"
-                    >
-                      <Flex direction="column" gap="1" className="basic-setting-copy">
-                        <Text size="2" weight="bold">
-                          五星礼装掉落自动停止
-                        </Text>
-                        <Text size="1" color="gray">
-                          开启后在战利品结算页检测前两行，累计达到目标数量后停止
-                        </Text>
-                      </Flex>
-
-                      <Switch
-                        checked={stopOnFiveStarCeDrop}
-                        onCheckedChange={setStopOnFiveStarCeDrop}
-                        disabled={disabled || !project}
-                        aria-label="五星礼装掉落自动停止"
-                      />
-                    </Flex>
-
-                    {stopOnFiveStarCeDrop && (
-                      <Flex
-                        align="center"
-                        justify="between"
-                        gap="4"
-                        wrap="wrap"
-                        className="basic-setting-row"
-                      >
-                        <Flex direction="column" gap="1" className="basic-setting-copy">
-                          <Text size="2" weight="bold">
-                            掉落个数
-                          </Text>
-                          <Text size="1" color="gray">
-                            本次自动化运行内累计计算，默认 1
-                          </Text>
-                        </Flex>
-
-                        <Flex align="center" gap="2" className="battle-repeat-counter">
-                          <Button
-                            type="button"
-                            color="indigo"
-                            disabled={disabled || !project || targetCount <= 1}
-                            aria-label="减少五星礼装掉落个数"
-                            onClick={() => setTargetCount(targetCount - 1)}
-                          >
-                            <MinusIcon width={15} height={15} />
-                          </Button>
-                          <TextField.Root
-                            className="battle-counter-value"
-                            type="number"
-                            min="1"
-                            step="1"
-                            variant="soft"
-                            radius="none"
-                            inputMode="numeric"
-                            aria-label="五星礼装掉落个数"
-                            value={targetCount}
-                            disabled={disabled || !project}
-                            onChange={(event) => {
-                              const parsed = Number(event.currentTarget.value);
-                              if (Number.isInteger(parsed) && parsed > 0) {
-                                setTargetCount(parsed);
-                              }
-                            }}
-                          />
-                          <Button
-                            type="button"
-                            disabled={disabled || !project}
-                            color="indigo"
-                            aria-label="增加五星礼装掉落个数"
-                            onClick={() => setTargetCount(targetCount + 1)}
-                          >
-                            <PlusIcon width={15} height={15} />
-                          </Button>
-                        </Flex>
-                      </Flex>
-                    )}
-                  </Flex>
-                </Box>
-              </Box>
-            </Box>
-          </Flex>
-        </Flex>
-      </Dialog.Content>
-    </Dialog.Root>
-  );
-}
-
 export function BattlePage({
   projects,
   projectCatalog,
@@ -428,6 +197,8 @@ export function BattlePage({
   onReorderProjectGroups,
   onReorderProjectsInGroup,
   onOpenProjectSettings,
+  beforeShare,
+  onFormationImported,
   onUpdateProject,
   onBack,
   onOpenHome,
@@ -436,25 +207,14 @@ export function BattlePage({
   onLogEntry,
   battleRunStatus = null,
 }: BattlePageProps) {
-  const [running, setRunning] = useState(false);
+  const running = isBattleRunActive(battleRunStatus);
   const [rainbowConfirmOpen, setRainbowConfirmOpen] = useState(false);
-  const [stopAfterCurrentRequested, setStopAfterCurrentRequested] = useState(false);
-  const [advancedSettingsOpen, setAdvancedSettingsOpen] = useState(false);
+  const [stopAfterCurrentRun, setStopAfterCurrentRun] = useState<number | null>(null);
+  const activeRunStartedAt = battleRunStatus?.startedAtMs;
+  const stopAfterCurrentRequested = running && stopAfterCurrentRun === activeRunStartedAt;
   const [draft, setDraft] = useState<BattleProjectDraft | null>(null);
   const [startError, setStartError] = useState<string | null>(null);
   const draftRef = useRef<BattleProjectDraft | null>(null);
-
-  useEffect(() => {
-    const unlisten = listen<AutomationEvent>("automation-status", (event) => {
-      if (isAutomationTerminal(event.payload)) {
-        setRunning(false);
-        setStopAfterCurrentRequested(false);
-      }
-    });
-    return () => {
-      unlisten.then((fn) => fn());
-    };
-  }, []);
 
   const selectedProject = projects.find((project) => project.id === activeProjectId) ?? null;
   const projectDraft = useMemo(
@@ -509,8 +269,6 @@ export function BattlePage({
         : projectDraftFromProject(selectedProject);
     const maxMissionRuns =
       latestDraft.repeatMode === "count" ? latestDraft.repeatCount : null;
-    setRunning(true);
-    setStopAfterCurrentRequested(false);
     onAutomationStart?.(maxMissionRuns);
 
     const config = buildProjectRunConfig(selectedProject, {
@@ -523,8 +281,6 @@ export function BattlePage({
     invoke("start_automation", { config }).catch((err) => {
       onLogEntry?.(`启动失败: ${String(err)}`);
       onAutomationStartFailed?.();
-      setRunning(false);
-      setStopAfterCurrentRequested(false);
     });
   }, [
     onAutomationStart,
@@ -547,21 +303,20 @@ export function BattlePage({
   const handleStop = useCallback(() => {
     invoke("stop_automation")
       .then(() => {
-        setRunning(false);
-        setStopAfterCurrentRequested(false);
         onLogEntry?.("已请求停止自动化");
       })
       .catch(console.error);
   }, [onLogEntry]);
 
   const handleStopAfterCurrent = useCallback(() => {
+    if (activeRunStartedAt == null) return;
     invoke("stop_automation_after_current")
       .then(() => {
-        setStopAfterCurrentRequested(true);
+        setStopAfterCurrentRun(activeRunStartedAt);
         onLogEntry?.("已设置：运行完当前轮次后停止");
       })
       .catch(console.error);
-  }, [onLogEntry]);
+  }, [activeRunStartedAt, onLogEntry]);
 
   const handleRepeatModeChange = useCallback(
     (nextMode: BattleRepeatMode) => {
@@ -668,6 +423,8 @@ export function BattlePage({
     <Flex direction="column" className="battle-page workspace-page">
       <Box className="battle-topbar">
         <PageHeader title="运行设置" english="RUN SETTINGS" onBack={onBack} backDisabled={running}><ProjectBar headerStyle
+          beforeShare={beforeShare}
+          onFormationImported={onFormationImported}
           projects={projects}
           projectCatalog={projectCatalog}
           grandClassDefinitions={grandClassDefinitions}
@@ -872,20 +629,7 @@ export function BattlePage({
         </Box>
       </Flex>
 
-      <Flex justify="between" align="center" className="battle-footer" gap="3">
-        <Flex align="center" gap="2">
-          <Button
-            type="button"
-            variant="soft"
-            color="gray"
-            className="battle-advanced-settings-button"
-            disabled={running || !selectedProject}
-            onClick={() => setAdvancedSettingsOpen(true)}
-          >
-            <GearIcon width={16} height={16} />
-            <Text size="2">高级设置</Text>
-          </Button>
-        </Flex>
+      <Flex justify="end" align="center" className="battle-footer" gap="3">
         <Flex align="center" justify="end" className="battle-task-actions">
           {running && (
             <>
@@ -893,17 +637,9 @@ export function BattlePage({
               <span className="battle-task-action-divider" aria-hidden="true" />
             </>
           )}
-          <TaskActionButton running={running} disabled={!selectedProject} onClick={running ? handleStop : handleStart} />
+          <TaskActionButton running={running} disabled={!running && !selectedProject} onClick={running ? handleStop : handleStart} />
         </Flex>
       </Flex>
-
-      <BattleAdvancedSettingsDialog
-        open={advancedSettingsOpen}
-        project={selectedProject}
-        disabled={running}
-        onOpenChange={setAdvancedSettingsOpen}
-        onUpdateProject={updateSelectedProject}
-      />
 
       <AlertDialog.Root open={rainbowConfirmOpen} onOpenChange={setRainbowConfirmOpen}>
         <AlertDialog.Content maxWidth="420px">

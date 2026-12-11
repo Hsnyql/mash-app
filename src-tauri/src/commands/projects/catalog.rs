@@ -55,14 +55,14 @@ pub(crate) fn write_project_catalog_to_path(
 }
 
 pub(crate) fn read_project_catalog(
-    app: &tauri::AppHandle,
+    app: &crate::ProfileApp,
     projects: &[Project],
 ) -> Result<ProjectCatalog, String> {
     read_project_catalog_from_path(&project_catalog_path(app), projects)
 }
 
 pub(crate) fn write_project_catalog(
-    app: &tauri::AppHandle,
+    app: &crate::ProfileApp,
     catalog: &ProjectCatalog,
 ) -> Result<(), String> {
     write_project_catalog_to_path(&project_catalog_path(app), catalog)
@@ -135,16 +135,18 @@ pub(crate) fn reorder_catalog_ids(
 }
 
 #[tauri::command]
-pub(crate) fn get_project_catalog(app: tauri::AppHandle) -> Result<ProjectCatalog, String> {
+pub(crate) fn get_project_catalog(app: crate::ProfileApp) -> Result<ProjectCatalog, String> {
+    let _guard = app.state::<ProjectStoreLock>().inner().lock()?;
     let projects = read_projects(&app)?;
     read_project_catalog(&app, &projects)
 }
 
 #[tauri::command]
 pub(crate) fn create_project_group(
-    app: tauri::AppHandle,
+    app: crate::ProfileApp,
     name: String,
 ) -> Result<ProjectCatalog, String> {
+    let _guard = app.state::<ProjectStoreLock>().inner().lock()?;
     let projects = read_projects(&app)?;
     let mut catalog = read_project_catalog(&app, &projects)?;
     let name = validate_project_group_name(&catalog, &name, None)?;
@@ -159,10 +161,11 @@ pub(crate) fn create_project_group(
 
 #[tauri::command]
 pub(crate) fn rename_project_group(
-    app: tauri::AppHandle,
+    app: crate::ProfileApp,
     group_id: String,
     name: String,
 ) -> Result<ProjectCatalog, String> {
+    let _guard = app.state::<ProjectStoreLock>().inner().lock()?;
     let projects = read_projects(&app)?;
     let mut catalog = read_project_catalog(&app, &projects)?;
     let name = validate_project_group_name(&catalog, &name, Some(&group_id))?;
@@ -178,9 +181,10 @@ pub(crate) fn rename_project_group(
 
 #[tauri::command]
 pub(crate) fn delete_project_group(
-    app: tauri::AppHandle,
+    app: crate::ProfileApp,
     group_id: String,
 ) -> Result<ProjectCatalog, String> {
+    let _guard = app.state::<ProjectStoreLock>().inner().lock()?;
     let projects = read_projects(&app)?;
     let mut catalog = read_project_catalog(&app, &projects)?;
     let index = catalog
@@ -196,10 +200,11 @@ pub(crate) fn delete_project_group(
 
 #[tauri::command]
 pub(crate) fn move_project_to_group(
-    app: tauri::AppHandle,
+    app: crate::ProfileApp,
     project_id: String,
     group_id: Option<String>,
 ) -> Result<ProjectCatalog, String> {
+    let _guard = app.state::<ProjectStoreLock>().inner().lock()?;
     let projects = read_projects(&app)?;
     if !projects.iter().any(|project| project.id == project_id) {
         return Err(format!("project not found: {project_id}"));
@@ -212,9 +217,10 @@ pub(crate) fn move_project_to_group(
 
 #[tauri::command]
 pub(crate) fn reorder_project_groups(
-    app: tauri::AppHandle,
+    app: crate::ProfileApp,
     group_ids: Vec<String>,
 ) -> Result<ProjectCatalog, String> {
+    let _guard = app.state::<ProjectStoreLock>().inner().lock()?;
     let projects = read_projects(&app)?;
     let mut catalog = read_project_catalog(&app, &projects)?;
     let mut current_group_ids: Vec<String> = catalog
@@ -237,10 +243,11 @@ pub(crate) fn reorder_project_groups(
 
 #[tauri::command]
 pub(crate) fn reorder_projects_in_group(
-    app: tauri::AppHandle,
+    app: crate::ProfileApp,
     group_id: Option<String>,
     project_ids: Vec<String>,
 ) -> Result<ProjectCatalog, String> {
+    let _guard = app.state::<ProjectStoreLock>().inner().lock()?;
     let projects = read_projects(&app)?;
     let mut catalog = read_project_catalog(&app, &projects)?;
     let current_ids = if let Some(group_id) = group_id.as_deref() {

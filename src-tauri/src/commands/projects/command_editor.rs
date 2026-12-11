@@ -1,10 +1,6 @@
 //! Command editor mutations stay backend-owned.
 use super::*;
 use serde_json::{json, Value};
-use std::sync::Mutex;
-
-#[derive(Default)]
-pub(crate) struct CommandEditorLock(Mutex<()>);
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -57,6 +53,7 @@ fn normalize_documents(scenes: Vec<Value>, advanced: bool) -> Result<Vec<Value>,
                     scene.turns.push(AdvancedBattleTurn {
                         id: uuid::Uuid::new_v4().to_string(),
                         actions: std::mem::take(&mut scene.startup_actions),
+                        grand_card_strategy: None,
                     });
                 }
                 scene.startup_actions.clear();
@@ -98,17 +95,17 @@ fn normalize_documents(scenes: Vec<Value>, advanced: bool) -> Result<Vec<Value>,
 }
 
 fn read_document(
-    app: &tauri::AppHandle,
+    app: &crate::ProfileApp,
     project_id: &str,
     advanced: bool,
 ) -> Result<Vec<Value>, String> {
     let values = if advanced {
-        load_advanced_battle_scenes(app.clone(), project_id.to_string())?
+        load_advanced_battle_scenes_from_root(&profile_data_dir(app), project_id)?
             .into_iter()
             .map(serde_json::to_value)
             .collect::<Result<Vec<_>, _>>()
     } else {
-        load_battle_scenes(app.clone(), project_id.to_string())?
+        load_battle_scenes_from_root(&profile_data_dir(app), project_id)?
             .into_iter()
             .map(serde_json::to_value)
             .collect::<Result<Vec<_>, _>>()
@@ -118,7 +115,7 @@ fn read_document(
 }
 
 fn write_document(
-    app: &tauri::AppHandle,
+    app: &crate::ProfileApp,
     project_id: &str,
     advanced: bool,
     scenes: &[Value],
@@ -166,7 +163,11 @@ fn mutate_document(
         }
         CommandEditorMutation::AddTurn => {
             let turns = scenes[wave]["turns"].as_array_mut().ok_or("回合配置无效")?;
-            turns.push(default_turn(advanced));
+            let mut added = default_turn(advanced);
+            if advanced {
+                added["grandCardStrategy"] = json!(GrandCardStrategy::default());
+            }
+            turns.push(added);
             next_turn = turns.len() - 1;
         }
         CommandEditorMutation::DeleteTurn => {
@@ -199,12 +200,12 @@ fn mutate_document(
 
 #[tauri::command]
 pub(crate) fn load_command_editor(
-    app: tauri::AppHandle,
-    editor_lock: tauri::State<'_, CommandEditorLock>,
+    app: crate::ProfileApp,
+    editor_lock: crate::ProfileState<ProjectStoreLock>,
     project_id: String,
     advanced: bool,
 ) -> Result<CommandEditorState, String> {
-    let _guard = editor_lock.0.lock().map_err(|e| e.to_string())?;
+    let _guard = editor_lock.lock()?;
     let scenes = read_document(&app, &project_id, advanced)?;
     // Persist backend defaults once so subsequent mutations use the same identities.
     write_document(&app, &project_id, advanced, &scenes)?;
@@ -217,17 +218,23 @@ pub(crate) fn load_command_editor(
 
 #[tauri::command]
 pub(crate) fn mutate_command_editor(
-    app: tauri::AppHandle,
-    editor_lock: tauri::State<'_, CommandEditorLock>,
+    app: crate::ProfileApp,
+    editor_lock: crate::ProfileState<ProjectStoreLock>,
     project_id: String,
     advanced: bool,
     mutation: CommandEditorMutation,
     wave: usize,
     turn: usize,
 ) -> Result<CommandEditorState, String> {
-    let _guard = editor_lock.0.lock().map_err(|e| e.to_string())?;
+    let _guard = editor_lock.lock()?;
     let scenes = read_document(&app, &project_id, advanced)?;
-    let next = mutate_document(scenes, advanced, mutation, wave, turn)?;
+    let mut next = mutate_document(scenes, advanced, mutation, wave, turn)?;
+    next.scenes = super::member_references::normalize_stored_member_metadata(
+        &profile_data_dir(&app),
+        &project_id,
+        next.scenes,
+        advanced,
+    )?;
     write_document(&app, &project_id, advanced, &next.scenes)?;
     Ok(next)
 }
@@ -251,6 +258,85 @@ mod tests {
             1
         );
         assert!(advanced[0]["startupActions"].as_array().unwrap().is_empty());
+    }
+    #[test]
+    fn grand_attack_strategies_survive_turn_edits_and_formation_shares() {
+        let scenes =
+            normalize_documents(vec![json!({"id":"grand","turns":[{"id":"first"}]})], true)
+                .unwrap();
+        let added = mutate_document(scenes, true, CommandEditorMutation::AddTurn, 0, 0).unwrap();
+        let mut second_turn = added.scenes[0]["turns"][1].clone();
+        assert_eq!(second_turn["grandCardStrategy"]["customRules"], json!([]));
+        second_turn["grandCardStrategy"]["customRules"] = json!([{
+            "id":"rule", "name":"宝具优先", "slots":[{"kind":"np","color":"any"}]
+        }]);
+        let edited = mutate_document(
+            added.scenes,
+            true,
+            CommandEditorMutation::UpdateTurn { turn: second_turn },
+            0,
+            1,
+        )
+        .unwrap();
+        let slots: Vec<_> = (0..6)
+            .map(|index| {
+                let kind = if index == 2 { "support" } else { "servant" };
+                json!({"id":format!("member-{index}"),"type":kind})
+            })
+            .collect();
+        let shared = crate::formation_share::encode(&json!({
+            "project":{"name":"冠位","slots":slots},
+            "advancedBattleScenes":edited.scenes,
+        }))
+        .unwrap();
+        let decoded = crate::formation_share::decode(&shared).unwrap();
+        let scenes = normalize_documents(
+            decoded["advancedBattleScenes"].as_array().unwrap().clone(),
+            true,
+        )
+        .unwrap();
+        let turns = &scenes[0]["turns"];
+        assert!(turns[0].get("grandCardStrategy").is_none());
+        assert_eq!(
+            turns[1]["grandCardStrategy"]["customRules"][0]["slots"][0]["kind"],
+            "np"
+        );
+    }
+
+    #[test]
+    fn selected_skill_forms_survive_document_round_trips_and_legacy_actions_stay_compatible() {
+        for advanced in [false, true] {
+            for form_id in [None, Some(2550_u32), Some(2477450_u32)] {
+                let mut action = json!({"type":"servant","id":"mash-skill","servant":"servant_1","servantId":1,"skill":"skill_2","target":null});
+                if let Some(id) = form_id {
+                    action["skillFormId"] = json!(id);
+                }
+                let scene = if advanced {
+                    json!({"id":"scene","turns":[{"id":"turn","actions":[action.clone()]}]})
+                } else {
+                    json!({"id":"scene","turns":[{"id":"turn","preparationActions":[action.clone()]}]})
+                };
+                let normalized = normalize_documents(vec![scene], advanced).unwrap();
+                let saved = serde_json::to_string(&normalized).unwrap();
+                let restored =
+                    normalize_documents(serde_json::from_str(&saved).unwrap(), advanced).unwrap();
+                let key = if advanced {
+                    "actions"
+                } else {
+                    "preparationActions"
+                };
+                let restored_action = &restored[0]["turns"][0][key][0];
+                assert_eq!(
+                    restored_action.get("skillFormId"),
+                    action.get("skillFormId")
+                );
+                assert!(restored_action["target"].is_null());
+                let rule_action: AdvancedAction = serde_json::from_value(action.clone()).unwrap();
+                let converted =
+                    serde_json::to_value(rule_action.as_preparation_action().unwrap()).unwrap();
+                assert_eq!(converted.get("skillFormId"), action.get("skillFormId"));
+            }
+        }
     }
     #[test]
     fn deletes_first_or_last_turn_and_preserves_other_configuration() {

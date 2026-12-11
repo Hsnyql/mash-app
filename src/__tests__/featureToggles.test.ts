@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { createFeatureToggles } from "../featureToggles";
+import { createFeatureToggles as createTogglesForVersion } from "../featureToggles";
+
+function createFeatureToggles(env: Parameters<typeof createTogglesForVersion>[0], version = "0.33.0") {
+  return createTogglesForVersion(env, version);
+}
 
 describe("feature toggles", () => {
   it("allows tilted star orbits to be disabled without changing other features", () => {
@@ -19,7 +23,6 @@ describe("feature toggles", () => {
       grandCardPriority: true,
       turnAttackModes: true,
       settingsDebug: true,
-      autoFriendRequest: false,
       tiltedStarOrbitsBackground: true,
     });
   });
@@ -34,10 +37,34 @@ describe("feature toggles", () => {
       grandCardPriority: false,
       turnAttackModes: true,
       settingsDebug: false,
-      autoFriendRequest: false,
       tiltedStarOrbitsBackground: true,
     });
   });
+
+  it("enables CV debug and application debug settings for a Beta release", () => {
+    expect(createFeatureToggles({ DEV: false }, "0.33.0-beta.148")).toEqual({
+      ...createFeatureToggles({ DEV: false }),
+      cvDebug: true,
+      settingsDebug: true,
+    });
+  });
+
+  it("honors an explicit CV debug opt-out in a Beta release", () => {
+    expect(createFeatureToggles({
+      DEV: false,
+      VITE_FEATURE_CV_DEBUG: "false",
+    }, "0.33.0-beta.148")).toMatchObject({ cvDebug: false, settingsDebug: true });
+  });
+
+  it.each(["0.33.0-rc.1", "0.33.0-beta.0", "0.33.0-beta.1.preview"])(
+    "keeps CV debug and application debug settings hidden in a release with version %s",
+    (version) => {
+      expect(createFeatureToggles({ DEV: false }, version)).toMatchObject({
+        cvDebug: false,
+        settingsDebug: false,
+      });
+    },
+  );
 
   it("allows production builds to opt in per feature", () => {
     expect(
@@ -50,7 +77,6 @@ describe("feature toggles", () => {
         VITE_FEATURE_CV_DEBUG: "1",
         VITE_FEATURE_GRAND_CARD_PRIORITY: "on",
         VITE_FEATURE_TURN_ATTACK_MODES: "true",
-        VITE_FEATURE_AUTO_FRIEND_REQUEST: "true",
       })
     ).toEqual({
       servantEnhancement: true,
@@ -61,7 +87,6 @@ describe("feature toggles", () => {
       grandCardPriority: true,
       turnAttackModes: true,
       settingsDebug: false,
-      autoFriendRequest: true,
       tiltedStarOrbitsBackground: true,
     });
   });

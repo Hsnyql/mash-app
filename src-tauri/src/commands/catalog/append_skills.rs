@@ -24,9 +24,9 @@ fn append_skill_icon_paths(icons_dir: &Path) -> [SkillIconEntry; 5] {
 
 #[tauri::command]
 pub(crate) fn get_append_skill_icon_paths(
-    app: tauri::AppHandle,
+    app: crate::ProfileApp,
 ) -> Result<[SkillIconEntry; 5], String> {
-    Ok(append_skill_icon_paths(&app_assets_dir(&app).join("icons")))
+    Ok(append_skill_icon_paths(&app_assets_dir(&app)?.join("icons")))
 }
 
 #[cfg(test)]

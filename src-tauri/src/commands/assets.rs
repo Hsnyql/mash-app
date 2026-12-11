@@ -7,13 +7,37 @@ pub(crate) const ASSETS_MANIFEST_JSON: &str = include_str!("../../resources/asse
 pub(crate) const ASSET_DOWNLOAD_PROGRESS_EVENT: &str = "asset-download-progress";
 // To add a new asset directory: append its name here. install_asset_directories and
 // cleanup_replaced_asset_trees will handle it automatically.
-pub(crate) const ASSET_DIRS: &[&str] = &["servants", "ces", "icons", "skills", "mystic-codes"];
+pub(crate) const ASSET_DIRS: &[&str] = &[
+    "servants",
+    "ces",
+    "icons",
+    "skills",
+    "mystic-codes",
+    "events",
+    "catalogs",
+];
 
 #[derive(serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AssetsAppManifest {
     pub(crate) assets_version: u32,
     pub(crate) latest_url: String,
+    #[serde(default)]
+    pub(crate) manual_import: ManualAssetImportManifest,
+}
+
+#[derive(serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ManualAssetImportManifest {
+    #[serde(default)]
+    pub(crate) bases: Vec<ManualAssetBaseRelease>,
+    #[serde(default)]
+    pub(crate) patches: Vec<AssetsPatchRelease>,
+}
+
+#[derive(serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ManualAssetBaseRelease {
+    pub(crate) version: u32,
+    pub(crate) sha256: String,
 }
 
 #[derive(serde::Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -156,6 +180,16 @@ pub(crate) fn refresh_asset_protocol_scope(app: &tauri::AppHandle) -> Result<(),
         asset_scope
             .allow_directory(dir, true)
             .map_err(|e| e.to_string())?;
+    }
+    if let Ok(root) = app_assets_dir(app) {
+        for name in ["skills", "icons", "events"] {
+            let directory = root.join(name);
+            if directory.is_dir() {
+                asset_scope
+                    .allow_directory(directory, true)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
     }
     Ok(())
 }
@@ -336,6 +370,10 @@ pub(crate) fn asset_patch_chain(
 
 mod import;
 pub(crate) use import::*;
+
+mod patches;
+
+mod import_validation;
 
 mod status;
 pub(crate) use status::*;

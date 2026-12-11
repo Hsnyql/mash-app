@@ -5,7 +5,10 @@
 
 use super::*;
 use crate::commands::runtime::resolve_resource_image_path;
-use crate::paths::app_data_dir;
+use crate::paths::profile_data_dir;
+
+mod friend_request;
+pub(crate) use friend_request::FriendRequestProgress;
 
 // ---------------------------------------------------------------------------
 // Battle-result tap targets. Each post-battle page has a single forward
@@ -23,14 +26,6 @@ pub(crate) const BATTLE_RESULT_LOOT_NEXT: Point = Point::new(0.874, 0.890);
 /// after using a non-friend support.
 pub(crate) const BATTLE_RESULT_FRIEND_SKIP: Point = Point::new(0.254, 0.854);
 pub(crate) const BATTLE_RESULT_FRIEND_REQUEST: Point = Point::new(0.746, 0.854);
-const BATTLE_RESULT_FRIEND_REQUEST_TEMPLATE: &str =
-    "battle-result/text_battle_result_friend_request";
-const BATTLE_RESULT_FRIEND_REQUEST_REGION: NormRect = NormRect {
-    x: 0.62,
-    y: 0.806,
-    w: 0.157,
-    h: 0.095,
-};
 /// "Continue / Repeat" button on the final continue page — taps this when
 /// `RunConfig::repeat_mission` is true.
 pub(crate) const BATTLE_RESULT_CONTINUE_REPEAT: Point = Point::new(0.657, 0.809);
@@ -171,8 +166,8 @@ pub(crate) fn five_star_ce_template_size(screen_w: u32, screen_h: u32) -> (u32, 
     )
 }
 
-pub(crate) fn battle_result_loot_screenshot_dir(app: &tauri::AppHandle) -> PathBuf {
-    battle_result_loot_screenshot_dir_in_root(&app_data_dir(app))
+pub(crate) fn battle_result_loot_screenshot_dir(app: &crate::ProfileApp) -> PathBuf {
+    battle_result_loot_screenshot_dir_in_root(&profile_data_dir(app))
 }
 
 pub(crate) fn battle_result_loot_screenshot_dir_in_root(root: &Path) -> PathBuf {
@@ -190,8 +185,8 @@ pub(crate) fn battle_result_loot_screenshot_filename(
     format!("loot-{millis:013}-run{:04}.jpg", completed_mission_runs + 1,)
 }
 
-pub(crate) fn bond_level_up_screenshot_dir(app: &tauri::AppHandle) -> PathBuf {
-    bond_level_up_screenshot_dir_in_root(&app_data_dir(app))
+pub(crate) fn bond_level_up_screenshot_dir(app: &crate::ProfileApp) -> PathBuf {
+    bond_level_up_screenshot_dir_in_root(&profile_data_dir(app))
 }
 
 pub(crate) fn bond_level_up_screenshot_dir_in_root(root: &Path) -> PathBuf {
@@ -481,36 +476,6 @@ impl Runner {
         Ok(path)
     }
 
-    pub(crate) fn handle_battle_result_friend_request(&mut self) -> AutomationResult<()> {
-        if self.battle_result_friend_request_handled {
-            thread::sleep(BATTLE_RESULT_TAP_INTERVAL);
-            return Ok(());
-        }
-        self.battle_result_friend_request_handled = true;
-        let should_request = self.config.auto_friend_request
-            && self
-                .sidecar()
-                .find_element(
-                    None,
-                    BATTLE_RESULT_FRIEND_REQUEST_TEMPLATE,
-                    BATTLE_RESULT_FRIEND_REQUEST_REGION,
-                    0.85,
-                )
-                .recoverable()?
-                .ok()
-                .flatten()
-                .is_some();
-        let (message, point) = if should_request {
-            ("自动申请好友", BATTLE_RESULT_FRIEND_REQUEST)
-        } else {
-            ("跳过好友申请", BATTLE_RESULT_FRIEND_SKIP)
-        };
-        self.emit("BattleResultFriendRequest", message);
-        Ok(if self.tap_at("BattleResultFriendRequest", point) {
-            thread::sleep(ACTION_DELAY);
-        })
-    }
-
     /// Final continue page. Branches on `RunConfig::repeat_mission`:
     ///
     /// * `true` — tap "Next" so FGO re-queues the same quest. Per-run
@@ -521,23 +486,42 @@ impl Runner {
     /// * `false` — tap "Close" and transition to `Finished`. The main
     ///   loop's post-handler check exits cleanly so the user sees the
     ///   "已完成" toast.
-    pub(crate) fn handle_battle_result_continue(&mut self) {
+    pub(crate) fn handle_battle_result_continue(&mut self) -> AutomationResult<()> {
+        if self.interlude.is_some() {
+            let screen = "BattleResultContinue";
+            self.emit(screen, "关闭战斗结算");
+            if self.tap_until_screen_changes(
+                screen,
+                Screen::BattleResultContinue,
+                BATTLE_RESULT_CONTINUE_STOP,
+                BATTLE_RESULT_TAP_INTERVAL,
+                BATTLE_RESULT_TAP_TIMEOUT,
+            )? {
+                self.finish_interlude_takeover_after_settlement();
+            } else if !self.is_cancelled()
+                && !matches!(*self.state.lock().unwrap(), RunnerState::Error { .. })
+            {
+                self.fail_action(screen, "关闭战斗结算", "请在游戏内手动关闭结算页".into());
+            }
+            return Ok(());
+        }
+
         if self.battle_result_continue_handled {
             self.emit("BattleResultContinue", "等待结算页切换…");
             thread::sleep(ACTION_DELAY);
-            return;
+            return Ok(());
         }
         self.battle_result_continue_handled = true;
 
         if self.rank_up_quest_active() {
-            self.complete_rank_up_quest_run();
+            self.record_quest_battle_completion();
             self.emit("BattleResultContinue", "结束当前强化关卡，返回任务列表");
             if !self.tap_at("BattleResultContinue", BATTLE_RESULT_CONTINUE_STOP) {
-                return;
+                return Ok(());
             }
             self.mark_rank_up_quest_return_pending();
             thread::sleep(ACTION_DELAY);
-            return;
+            return Ok(());
         }
 
         self.completed_mission_runs += 1;
@@ -552,7 +536,7 @@ impl Runner {
         if should_repeat && !reached_run_cap && !self.should_stop_after_current() {
             self.emit("BattleResultContinue", "继续重复任务");
             if !self.tap_at("BattleResultContinue", BATTLE_RESULT_CONTINUE_REPEAT) {
-                return;
+                return Ok(());
             }
             self.team_changed = false;
             self.servants_placed.clear();
@@ -564,9 +548,10 @@ impl Runner {
                 &format!("结束任务（已完成 {} 轮）", self.completed_mission_runs),
             );
             if !self.tap_at("BattleResultContinue", BATTLE_RESULT_CONTINUE_STOP) {
-                return;
+                return Ok(());
             }
             self.transition_lifecycle(RunnerLifecycleEvent::Finished);
         }
+        Ok(())
     }
 }

@@ -3,8 +3,10 @@
 //! This module owns skill-form resolution, targeting metadata, selection
 //! options, and the associated asset lookups.
 
+use super::data::{catalog_json, CatalogCache};
 use crate::commands::runtime::resolve_servant_assets_dir;
 use crate::paths::app_assets_dir;
+use crate::server::Server;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -16,19 +18,24 @@ pub(crate) use selection::SkillSelectionEntry;
 #[cfg(test)]
 use selection::SkillSelectionOption;
 
-fn variants_raw_data() -> &'static HashMap<u32, Vec<serde_json::Value>> {
-    static VARIANTS: OnceLock<HashMap<u32, Vec<serde_json::Value>>> = OnceLock::new();
-    VARIANTS.get_or_init(|| {
-        let raw: Vec<serde_json::Value> =
-            serde_json::from_str(include_str!("../../resources/servants_variants.json"))
-                .expect("invalid servants_variants.json");
-        raw.into_iter()
+fn variants_raw_data(server: Server) -> Result<Arc<HashMap<u32, Vec<serde_json::Value>>>, String> {
+    static VARIANTS: CatalogCache<HashMap<u32, Vec<serde_json::Value>>> = CatalogCache::new();
+    static TW_VARIANTS: CatalogCache<HashMap<u32, Vec<serde_json::Value>>> = CatalogCache::new();
+    let (cache, name) = if server == Server::Tw {
+        (&TW_VARIANTS, "servants_variants_tw.json")
+    } else {
+        (&VARIANTS, "servants_variants.json")
+    };
+    cache.get_or_try_init(|| {
+        let raw: Vec<serde_json::Value> = catalog_json(name)?;
+        Ok(raw
+            .into_iter()
             .filter_map(|entry| {
                 let id = entry.get("id")?.as_u64()? as u32;
                 let variants = entry.get("variants")?.as_array()?.clone();
                 Some((id, variants))
             })
-            .collect()
+            .collect())
     })
 }
 
@@ -61,11 +68,17 @@ pub(crate) enum SkillTargetingMode {
 struct ServantSkillMaps {
     icon_map: HashMap<u32, String>,
     name_map: HashMap<u32, String>,
-    target_type_map: HashMap<u32, Vec<String>>,
+    targeting_map: HashMap<u32, SkillTargetingInfo>,
     selection_map: HashMap<u32, SkillSelectionEntry>,
 }
 
-fn skill_target_types(skill: &serde_json::Value) -> Vec<String> {
+#[derive(Clone)]
+struct SkillTargetingInfo {
+    func_target_types: Vec<String>,
+    needs_target: bool,
+}
+
+fn skill_targeting_info(skill: &serde_json::Value) -> SkillTargetingInfo {
     let mut values = skill
         .get("functions")
         .and_then(|v| v.as_array())
@@ -80,7 +93,39 @@ fn skill_target_types(skill: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default();
     values.sort();
     values.dedup();
-    values
+
+    let needs_target = match skill.get("targetingMode").and_then(|value| value.as_str()) {
+        Some("singleAlly" | "singleAllyExceptSelf" | "singleAllyIncludingSelf" | "mixed") => true,
+        Some("Other") => false,
+        _ => {
+            // Older assets may omit targetingMode. Branch skills can require
+            // selecting an ally even when their top-level functions are empty.
+            let mut self_target = false;
+            let mut other_target = false;
+            if let Some(branches) = skill
+                .pointer("/script/condBranchSkillInfo")
+                .and_then(|value| value.as_array())
+            {
+                for branch in branches {
+                    if branch.get("condType").and_then(|value| value.as_str())
+                        != Some("isSelfTarget")
+                    {
+                        continue;
+                    }
+                    if let Some(conditions) = branch.get("condValue").and_then(|v| v.as_array()) {
+                        self_target |= conditions.iter().any(|value| value.as_u64() == Some(1));
+                        other_target |= conditions.iter().any(|value| value.as_u64() == Some(0));
+                    }
+                }
+            }
+            !values.is_empty() || (self_target && other_target)
+        }
+    };
+
+    SkillTargetingInfo {
+        func_target_types: values,
+        needs_target,
+    }
 }
 
 fn parse_servant_skill_maps(
@@ -116,13 +161,13 @@ fn parse_servant_skill_maps(
         })
         .unwrap_or_default();
 
-    let target_type_map: HashMap<u32, Vec<String>> = skills
+    let targeting_map: HashMap<u32, SkillTargetingInfo> = skills
         .map(|skills| {
             skills
                 .iter()
                 .filter_map(|skill| {
                     let id = skill.get("id")?.as_u64()? as u32;
-                    Some((id, skill_target_types(skill)))
+                    Some((id, skill_targeting_info(skill)))
                 })
                 .collect()
         })
@@ -158,7 +203,7 @@ fn parse_servant_skill_maps(
     ServantSkillMaps {
         icon_map,
         name_map,
-        target_type_map,
+        targeting_map,
         selection_map,
     }
 }
@@ -229,11 +274,11 @@ fn variant_skill_form_ids(
     })
 }
 
-fn skill_target_types_from_asset(skills_dir: &Path, skill_id: u32) -> Option<Vec<String>> {
+fn skill_targeting_from_asset(skills_dir: &Path, skill_id: u32) -> Option<SkillTargetingInfo> {
     let raw = fs::read_to_string(skills_dir.join(skill_id.to_string()).join("skill.json")).ok()?;
     let skill: serde_json::Value = serde_json::from_str(&raw).ok()?;
     (skill.get("id").and_then(|id| id.as_u64()) == Some(skill_id as u64))
-        .then(|| skill_target_types(&skill))
+        .then(|| skill_targeting_info(&skill))
 }
 
 fn resolve_skill_targeting_entry(
@@ -250,21 +295,21 @@ fn resolve_skill_targeting_entry(
     let mut has_unresolved_form = false;
 
     for skill_id in skill_ids {
-        let target_types = maps
-            .target_type_map
+        let targeting = maps
+            .targeting_map
             .get(skill_id)
             .cloned()
-            .or_else(|| skill_target_types_from_asset(skills_dir, *skill_id));
-        let Some(target_types) = target_types else {
+            .or_else(|| skill_targeting_from_asset(skills_dir, *skill_id));
+        let Some(targeting) = targeting else {
             has_unresolved_form = true;
             continue;
         };
-        if target_types.is_empty() {
-            has_untargeted_form = true;
-        } else {
+        if targeting.needs_target {
             has_targeted_form = true;
-            func_target_types.extend(target_types);
+        } else {
+            has_untargeted_form = true;
         }
+        func_target_types.extend(targeting.func_target_types);
     }
     func_target_types.sort();
     func_target_types.dedup();
@@ -288,7 +333,27 @@ fn resolve_skill_targeting_entry(
     })
 }
 
-fn servant_skill_maps(app: &tauri::AppHandle, servant_id: u32) -> Option<Arc<ServantSkillMaps>> {
+fn servant_skill_maps(
+    app: &crate::ProfileApp,
+    servant_id: u32,
+    server: Server,
+) -> Option<Arc<ServantSkillMaps>> {
+    if server == Server::Tw {
+        static TW_CACHE: CatalogCache<Mutex<HashMap<u32, Arc<ServantSkillMaps>>>> =
+            CatalogCache::new();
+        let cache = TW_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = cache.lock().ok()?;
+        if let Some(cached) = guard.get(&servant_id) {
+            return Some(Arc::clone(cached));
+        }
+        let detail = resolve_servant_assets_dir(app)?
+            .join(servant_id.to_string())
+            .join("servant-tw.json");
+        let raw = serde_json::from_str(&fs::read_to_string(detail).ok()?).ok()?;
+        let maps = Arc::new(parse_servant_skill_maps(&raw, None));
+        guard.insert(servant_id, Arc::clone(&maps));
+        return Some(maps);
+    }
     static CACHE: OnceLock<Mutex<HashMap<u32, Arc<ServantSkillMaps>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     {
@@ -318,10 +383,10 @@ fn servant_skill_maps(app: &tauri::AppHandle, servant_id: u32) -> Option<Arc<Ser
 /// Derived skill maps are cached by `servant_id`; raw JSON is discarded after extraction.
 #[tauri::command]
 pub(crate) fn get_skill_icon_paths(
-    app: tauri::AppHandle,
+    app: crate::ProfileApp,
     servant_id: u32,
     variant_key: String,
-) -> [SkillIconEntry; 3] {
+) -> Result<[SkillIconEntry; 3], String> {
     let empty = || {
         [
             SkillIconEntry {
@@ -339,15 +404,17 @@ pub(crate) fn get_skill_icon_paths(
         ]
     };
 
-    let Some(skill_ids) = variant_skill_ids(variants_raw_data(), servant_id, &variant_key) else {
-        return empty();
+    let server = *app.state::<Mutex<Server>>().lock().unwrap();
+    let Some(skill_ids) = variant_skill_ids(&*variants_raw_data(server)?, servant_id, &variant_key)
+    else {
+        return Ok(empty());
     };
-    let Some(maps) = servant_skill_maps(&app, servant_id) else {
-        return empty();
+    let Some(maps) = servant_skill_maps(&app, servant_id, server) else {
+        return Ok(empty());
     };
 
-    let icons_dir = app_assets_dir(&app).join("icons");
-    skill_ids.map(|maybe_id| {
+    let icons_dir = app_assets_dir(&app)?.join("icons");
+    Ok(skill_ids.map(|maybe_id| {
         let path = maybe_id
             .and_then(|id| maps.icon_map.get(&id))
             .map(|filename| icons_dir.join(filename.as_str()))
@@ -358,18 +425,19 @@ pub(crate) fn get_skill_icon_paths(
             .cloned()
             .unwrap_or_default();
         SkillIconEntry { path, name }
-    })
+    }))
 }
 
 #[tauri::command]
 pub(crate) fn get_servant_skill_targeting(
-    app: tauri::AppHandle,
+    app: crate::ProfileApp,
     servant_id: u32,
     variant_key: String,
 ) -> Result<Vec<SkillTargetingEntry>, String> {
-    let skill_ids = variant_skill_form_ids(variants_raw_data(), servant_id, &variant_key)
+    let server = *app.state::<Mutex<Server>>().lock().unwrap();
+    let skill_ids = variant_skill_form_ids(&*variants_raw_data(server)?, servant_id, &variant_key)
         .ok_or_else(|| format!("未找到从者技能配置: {servant_id} ({variant_key})"))?;
-    let maps = servant_skill_maps(&app, servant_id)
+    let maps = servant_skill_maps(&app, servant_id, server)
         .ok_or_else(|| format!("未找到从者资源: {servant_id}"))?;
     let skills_dir = resolve_servant_assets_dir(&app)
         .and_then(|servants_dir| {
@@ -377,7 +445,7 @@ pub(crate) fn get_servant_skill_targeting(
                 .parent()
                 .map(|assets_dir| assets_dir.join("skills"))
         })
-        .unwrap_or_else(|| app_assets_dir(&app).join("skills"));
+        .map_or_else(|| app_assets_dir(&app).map(|path| path.join("skills")), Ok)?;
 
     Ok(skill_ids
         .iter()
@@ -390,13 +458,14 @@ pub(crate) fn get_servant_skill_targeting(
 
 #[tauri::command]
 pub(crate) fn get_servant_skill_selection(
-    app: tauri::AppHandle,
+    app: crate::ProfileApp,
     servant_id: u32,
     variant_key: String,
 ) -> Result<Vec<SkillSelectionEntry>, String> {
-    let skill_ids = variant_skill_ids(variants_raw_data(), servant_id, &variant_key)
+    let server = *app.state::<Mutex<Server>>().lock().unwrap();
+    let skill_ids = variant_skill_ids(&*variants_raw_data(server)?, servant_id, &variant_key)
         .ok_or_else(|| format!("未找到从者技能配置: {servant_id} ({variant_key})"))?;
-    let maps = servant_skill_maps(&app, servant_id)
+    let maps = servant_skill_maps(&app, servant_id, server)
         .ok_or_else(|| format!("未找到从者资源: {servant_id}"))?;
 
     Ok(skill_ids

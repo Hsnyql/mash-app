@@ -5,12 +5,15 @@ use crate::automation_error::{AutomationResult, AutomationResultExt};
 mod actions;
 mod ap_recovery;
 mod attack;
+#[cfg(dev)]
+mod battle_trace;
 mod config;
 mod coords;
 mod diagnostics;
 mod engine;
 mod fault_injection;
 mod grand;
+mod interlude;
 mod party;
 mod prebattle;
 mod rank_up_quest;
@@ -18,6 +21,8 @@ mod results;
 mod runtime;
 mod state;
 mod support;
+mod team_verification;
+mod team_verification_grand;
 
 pub(crate) use actions::*;
 #[cfg(test)]
@@ -27,11 +32,17 @@ use config::GrandServantRuntimeConfig;
 pub use config::*;
 pub(crate) use coords::*;
 pub(crate) use grand::*;
+use interlude::InterludeRuntime;
 pub(crate) use party::*;
 pub(crate) use rank_up_quest::*;
 pub(crate) use results::*;
 pub(crate) use state::*;
 pub(crate) use support::*;
+pub(crate) use team_verification::{build_team_check_targets, GrandCeExpectation, TeamCheckTarget};
+use team_verification::TeamCheckPlan;
+pub use team_verification::{
+    TeamCheckIssue, TeamVerificationControl, TeamVerificationDecision, TeamVerificationReport,
+};
 
 use crate::adb::Adb;
 use crate::battle_statistics::BattleRunRecorder;
@@ -57,7 +68,29 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
-use tauri::Emitter;
+
+#[cfg(dev)]
+macro_rules! battle_span {
+    ($runner:expr, $name:literal $(, $($fields:tt)+)?) => {
+        match $runner.battle_trace.parent_span() {
+            Some(parent) => tracing::info_span!(
+                target: crate::telemetry::BATTLE_TARGET, parent: &parent, $name $(, $($fields)+)?
+            ),
+            None => tracing::Span::none(),
+        }
+    };
+}
+#[cfg(dev)]
+use battle_span;
+
+macro_rules! battle_step {
+    ($runner:expr, $name:literal, $operation:expr) => {{
+        #[cfg(dev)]
+        let _span = battle_span!($runner, $name).entered();
+        $operation
+    }};
+}
+use battle_step;
 
 /// Poll cadence for `wait_for_attack_button` while a skill animation
 /// (cut-in, NP charge effect, etc.) is hiding the attack button.
@@ -95,11 +128,9 @@ const ATTACK_RETRY_NAVIGATION_TIMEOUT: Duration = Duration::from_secs(5);
 /// disappear if the game accepted the input. Keep this small so a missed
 /// tap retries promptly instead of stalling the whole turn.
 const SKILL_ACTIVATION_START_TIMEOUT: Duration = Duration::from_secs(2);
-/// After a submitted attack resolves back to Battle, wait briefly for a
-/// reliable `BATTLE m/n` HUD read before advancing the normal-mode turn
-/// counter. If CV keeps failing, fall back to the legacy turn-advance logic
-/// so automation does not stall forever.
-const POST_ATTACK_HUD_READ_TIMEOUT: Duration = Duration::from_secs(3);
+/// Allow the HUD to settle before selecting the initial normal-mode scene
+/// or advancing the turn after a submitted attack.
+const BATTLE_HUD_READ_TIMEOUT: Duration = Duration::from_secs(3);
 const COMMAND_CARD_COUNT: usize = 5;
 const DEFAULT_W: u32 = 1080;
 const DEFAULT_H: u32 = 1920;
@@ -111,13 +142,14 @@ pub struct Runner {
     sidecar_cache: Option<Arc<Mutex<Option<SidecarClient>>>>,
     config: RunConfig,
     rank_up_quest: Option<RankUpQuestRuntime>,
+    interlude: Option<InterludeRuntime>,
     scenes: Vec<BattleScene>,
     advanced_mode: bool,
     advanced_scenes: Vec<AdvancedBattleScene>,
     state: Arc<Mutex<RunnerState>>,
     cancel: Arc<AtomicBool>,
     stop_after_current: Arc<AtomicBool>,
-    app_handle: tauri::AppHandle,
+    app_handle: crate::ProfileApp,
     screen_w: u32,
     screen_h: u32,
     frame_w: u32,
@@ -133,10 +165,8 @@ pub struct Runner {
     /// disk; CE verification is silently skipped in that case so the
     /// existing flow (pick first OCR match) still works.
     ce_assets_dir: Option<PathBuf>,
-    /// Selected Mystic Code outfit icon used to verify the TeamConfirm page
-    /// before the quest-start tap. This is resolved with the persisted global
-    /// gender setting when the runner starts.
-    mystic_code_item_template: Option<PathBuf>,
+    /// Available outfit icons of both genders for the selected Mystic Code.
+    mystic_code_item_templates: Vec<PathBuf>,
     /// Game server this run targets (JP/CN). Forwarded to
     /// `load_servant_metadata` so the cached `support_meta.name` /
     /// `np_names` come out in the right language for the OCR model the
@@ -146,21 +176,20 @@ pub struct Runner {
     team_changed: bool,
     support_selected: bool,
     support_scroll_count: u32,
+    support_scroll_end_progress: SupportScrollEndProgress,
     /// How many times we've tapped the friend-list refresh button this run.
     /// Reset alongside `support_scroll_count` once a match is selected.
     support_refresh_count: u32,
-    /// True once we've tapped the class-filter tab corresponding to the
-    /// pinned servant's class. Reset on refresh (the refresh sometimes
-    /// snaps the UI back to "all") so we always re-confirm the filter
-    /// after a friend-list reload.
-    support_class_tab_done: bool,
+    /// Current class-tab scan, reset after refresh or support selection.
+    support_class_search: SupportClassSearchProgress,
     /// True after this run has saved CN's second-level EXTRA class choice.
     /// The game persists that choice, so later refreshes / repeated quests
     /// only need to tap the ordinary EXTRA tab again.
     support_extra_class_filter_configured: bool,
-    /// Avoid repeating the same warning while the runner is unwinding after
-    /// a blocked TeamConfirm check.
-    mystic_code_warning_emitted: bool,
+    /// Per-run recoverable gate shared with the IPC commands.
+    team_verification: Arc<Mutex<TeamVerificationControl>>,
+    team_check_targets: TeamCheckPlan,
+    mystic_code_name: Option<String>,
     /// Cached `(name, np_names, class_name)` for the pinned support
     /// servant. Loaded lazily on the first `handle_support_select` poll so
     /// we don't do disk I/O at 500ms cadence (and cleared between runs
@@ -171,13 +200,6 @@ pub struct Runner {
     /// Outer `Option` records whether resolution has already been attempted.
     support_ce_templates: Option<Vec<PathBuf>>,
     support_grand_ce_templates: Option<[Vec<PathBuf>; 3]>,
-    /// Whether the current refreshed support list has ever shown the Grand
-    /// avatar-frame probe. A missing probe before this flips true is not
-    /// enough to conclude the Grand section is exhausted, because first-page
-    /// template probes can be transiently stale while the list settles.
-    support_grand_section_seen: bool,
-    /// Consecutive Grand avatar-frame misses after the section was seen.
-    support_grand_section_misses: u8,
     /// Tracks visible skill-panel validation for the current support row.
     /// Owned and append skills are shown on alternating panels, so a row can
     /// only satisfy both groups across multiple OCR polls.
@@ -185,12 +207,15 @@ pub struct Runner {
     servants_placed: Vec<u32>,
     // Battle progress tracking
     battle: BattleState,
+    #[cfg(dev)]
+    battle_trace: battle_trace::BattleTrace,
     /// Exact three-card chain last submitted on the Attack screen. Kept until
     /// the next submission so a stuck partial selection can return to Battle
     /// and replay the same targets without repeating command-card/NP CV.
     last_attack_plan: Option<AttackRetryPlan>,
     completed_mission_runs: u32,
     ap_recovery_usage: BattleRunApRecoveryUsage,
+    progress: Arc<Mutex<BattleRunProgressEvent>>,
     pending_ap_recovery_item: Option<ApRecoveryItem>,
     run_recorder: Option<BattleRunRecorder>,
     last_run_statistics_checkpoint: Instant,
@@ -199,26 +224,25 @@ pub struct Runner {
     /// Keep its settlement log to one entry per result sequence.
     battle_result_bond_handled: bool,
     battle_result_loot_handled: bool,
-    battle_result_friend_request_handled: bool,
+    friend_request: FriendRequestProgress,
     battle_result_continue_handled: bool,
     /// Pluggable touch-injection backend (see `touch::TouchBackend`).
-    /// Currently always `adb-input`; the trait indirection is kept so
-    /// faster transports can be added later without changing the
-    /// runner's call sites. The runner just calls `tap` / `swipe` /
+    /// Chooses scrcpy when available, otherwise ADB Input.
+    /// The runner just calls `tap` / `swipe` /
     /// `swipe_with_settle` against the trait.
     touch: Box<dyn TouchBackend>,
     diagnostic_adb: Adb,
 }
 
 impl Runner {
-    pub fn new(
+    pub(crate) fn new(
         adb: Adb,
         sidecar: SidecarClient,
         config: RunConfig,
         scenes: Vec<BattleScene>,
         advanced_mode: bool,
         advanced_scenes: Vec<AdvancedBattleScene>,
-        app_handle: tauri::AppHandle,
+        app_handle: crate::ProfileApp,
         state: Arc<Mutex<RunnerState>>,
         cancel: Arc<AtomicBool>,
         stop_after_current: Arc<AtomicBool>,
@@ -226,15 +250,21 @@ impl Runner {
         frame_size: Option<(u32, u32)>,
         assets_dir: Option<PathBuf>,
         ce_assets_dir: Option<PathBuf>,
-        mystic_code_item_template: Option<PathBuf>,
+        mystic_code_item_templates: Vec<PathBuf>,
         server: Server,
         sidecar_cache: Option<Arc<Mutex<Option<SidecarClient>>>>,
         run_recorder: Option<BattleRunRecorder>,
+        progress: Arc<Mutex<BattleRunProgressEvent>>,
+        team_verification: Arc<Mutex<TeamVerificationControl>>,
+        team_check_targets: TeamCheckPlan,
+        mystic_code_name: Option<String>,
+        #[cfg(dev)] run_id: uuid::Uuid,
     ) -> Self {
         let (screen_w, screen_h) = screen_size.unwrap_or((DEFAULT_W, DEFAULT_H));
         let (frame_w, frame_h) = frame_size.unwrap_or((DEFAULT_FRAME_W, DEFAULT_FRAME_H));
-        let touch = touch::build(&adb, &app_handle, (screen_w, screen_h));
+        let touch = touch::build(&adb, &sidecar, &app_handle, (screen_w, screen_h));
         let rank_up_quest = config.rank_up_quest.clone().map(RankUpQuestRuntime::new);
+        let interlude = config.interlude.map(InterludeRuntime::new);
         Self {
             diagnostic_adb: adb,
             touch,
@@ -242,6 +272,7 @@ impl Runner {
             sidecar_cache,
             config,
             rank_up_quest,
+            interlude,
             scenes,
             advanced_mode,
             advanced_scenes,
@@ -255,40 +286,45 @@ impl Runner {
             frame_h,
             assets_dir,
             ce_assets_dir,
-            mystic_code_item_template,
+            mystic_code_item_templates,
             server,
             team_changed: false,
             support_selected: false,
             support_scroll_count: 0,
+            support_scroll_end_progress: SupportScrollEndProgress::default(),
             support_refresh_count: 0,
-            support_class_tab_done: false,
+            support_class_search: SupportClassSearchProgress::default(),
             support_extra_class_filter_configured: false,
             support_meta: None,
             support_ce_templates: None,
             support_grand_ce_templates: None,
-            support_grand_section_seen: false,
-            support_grand_section_misses: 0,
             support_level_progress: SupportLevelPanelProgress::default(),
             servants_placed: Vec::new(),
             battle: BattleState::new(),
+            #[cfg(dev)]
+            battle_trace: battle_trace::BattleTrace::new(run_id),
             last_attack_plan: None,
             completed_mission_runs: 0,
             ap_recovery_usage: BattleRunApRecoveryUsage::default(),
+            progress,
             pending_ap_recovery_item: None,
             run_recorder,
             last_run_statistics_checkpoint: Instant::now(),
             five_star_ce_drop_count: 0,
             battle_result_bond_handled: false,
             battle_result_loot_handled: false,
-            battle_result_friend_request_handled: false,
+            friend_request: FriendRequestProgress::default(),
             battle_result_continue_handled: false,
-            mystic_code_warning_emitted: false,
+            team_verification,
+            team_check_targets,
+            mystic_code_name,
         }
     }
 }
 
 impl Drop for Runner {
     fn drop(&mut self) {
+        self.clear_team_verification_report();
         // The touch backend's own Drop handles its cleanup. Today the
         // adb-input backend has nothing to clean up, but the trait
         // contract still lets a future backend (e.g. minitouch /

@@ -1,9 +1,10 @@
+import { TeamVerificationDialog } from "./features/battle/TeamVerificationDialog";
 import { PageHeader } from "./components/common/PageHeader";
 import { ObservatoryBackground } from "./components/common/ObservatoryBackground";
 import { TaskActionButton } from "./components/common/TaskActionButton";
 import { useState, useEffect, useMemo, useCallback, useRef } from "react";
-import { AlertDialog, Box, Button, Flex, Text, Spinner } from "@radix-ui/themes";
-import { check, type DownloadEvent, type Update } from "@tauri-apps/plugin-updater";
+import { Box, Flex, Text, Spinner } from "@radix-ui/themes";
+import type { DownloadEvent, Update } from "@tauri-apps/plugin-updater";
 import { invoke, listen } from "./tauri";
 import { ContentGrid } from "./features/team/ContentGrid";
 import { MysticCodeSelector } from "./features/team/MysticCodeSelector";
@@ -19,16 +20,22 @@ import { BattlePage } from "./features/battle/BattlePage";
 import { EnhancementPage } from "./features/enhancement/EnhancementPage";
 import { CraftEssenceEnhancementPage } from "./features/craft-essence-enhancement/CraftEssenceEnhancementPage";
 import { FriendPointSummonPage } from "./features/friend-point-summon/FriendPointSummonPage";
+import { LotteryDrawPage } from "./features/lottery-draw/LotteryDrawPage";
 import { RankUpQuestPage } from "./features/rank-up-quest/RankUpQuestPage";
 import { HomePage } from "./features/home/HomePage";
 import { DebugPage } from "./features/debug/DebugPage";
 import { StatusBar } from "./features/status/StatusBar";
+import { projectThresholdScope, waitForThresholdWrites } from "./features/settings/recognitionThresholdQueue";
+import type { ThresholdKey } from "./features/settings/recognitionSettingsModel";
+import { PendingProjectWrites } from "./features/projects/pendingProjectWrites";
 import { ProjectBar } from "./features/projects/ProjectBar";
 import { ProjectSettingsDialog } from "./features/projects/ProjectSettingsDialog";
 import { SetupPage } from "./features/setup/SetupPage";
 import { SettingsPage, type SettingsSection } from "./features/settings/SettingsPage";
 import { SelfCheckDialog } from "./features/settings/SelfCheckDialog";
-import { SoftwareUpdateDialog } from "./features/settings/SoftwareUpdateDialog";
+import { DeviceResolutionDialog } from "./features/device-resolution/DeviceResolutionDialog";
+import { PacketCapturePage } from "./features/packet-capture/PacketCapturePage";
+import { checkApplicationUpdate } from "./features/settings/applicationUpdate";
 import { createInitialProjectSlots } from "./features/team/projectSlots";
 import { relocateGrandCardStrategySlots, relocateGrandServants } from "./features/advanced/grandRuleSlots";
 import { featureToggles } from "./featureToggles";
@@ -39,6 +46,7 @@ import type { MysticCode } from "./types/mysticCode";
 import type {
   GrandClass,
   GrandClassDefinition,
+  OwnedGrandSlotChange,
   Project,
   ProjectCatalog,
 } from "./types/project";
@@ -46,10 +54,12 @@ import type { AssetBundleStatus } from "./types/assets";
 import type { RuntimeStatus } from "./types/runtime";
 import type { SelfCheckStatus } from "./types/selfCheck";
 import type { AppColorTheme, AppTheme, AppThemePreference } from "./types/theme";
+import type { Server } from "./types/server";
 import {
   DEFAULT_BATTLE_START_PANEL,
   normalizeBattleStartPanel,
   type BattleStartPanel,
+  type SkillEditorLayout,
   type MysticCodeGender,
 } from "./types/appUiSettings";
 import type { AdvancedBattleScene, BattleScene } from "./types/command";
@@ -67,6 +77,7 @@ import {
   type AttackLogMeta,
   type LogLevel,
   type OperationLogEntry,
+  type OperationLogEvent,
 } from "./operationLog";
 // The battle flow remains 队伍设置 → 指令设置 → 运行设置.
 // Home is an optional entry point for battle and the standalone tools;
@@ -79,7 +90,10 @@ type View =
   | "enhancement"
   | "craftEssenceEnhancement"
   | "friendPointSummon"
+  | "lotteryDraw"
   | "rankUpQuest"
+  | "interlude"
+  | "packetCapture"
   | "debug";
 
 interface AutomationEvent {
@@ -128,13 +142,39 @@ function App({
   onMysticCodeGenderChange = () => {},
   startupReady = true,
 }: AppProps) {
+  const projectWrites = useRef(new PendingProjectWrites());
+  const beforeFormationShare = useCallback(async (projectId: string) => {
+    await waitForThresholdWrites(projectThresholdScope(projectId));
+    await projectWrites.current.wait(projectId);
+  }, []);
   const [commandBusy, setCommandBusy] = useState(false);
+  const [navigationLocked, setNavigationLocked] = useState(false);
+  const navigationLocksRef = useRef({ packetCapture: false, resources: false });
+  const handlePacketCaptureNavigationLockChange = useCallback((locked: boolean) => {
+    navigationLocksRef.current.packetCapture = locked;
+    setNavigationLocked(locked || navigationLocksRef.current.resources);
+  }, []);
+  const handleResourcesNavigationLockChange = useCallback((locked: boolean) => {
+    navigationLocksRef.current.resources = locked;
+    setNavigationLocked(locked || navigationLocksRef.current.packetCapture);
+  }, []);
+  const isNavigationLocked = useCallback(() => (
+    navigationLocksRef.current.packetCapture || navigationLocksRef.current.resources
+  ), []);
   const [view, setView] = useState<View>("team");
+  const [server, setServer] = useState<Server | null>(null);
   const [homeMasterFigureId, setHomeMasterFigureId] = useState(470);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const handleOpenPacketCapture = useCallback(() => {
+    if (navigationLocksRef.current.packetCapture) return;
+    setSettingsOpen(false);
+    setView("packetCapture");
+  }, []);
   const [projectSettingsOpen, setProjectSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("basic");
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const activeProjectIdRef = useRef<string | null>(null);
+  const projectRefreshIdRef = useRef(0);
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectCatalog, setProjectCatalog] = useState<ProjectCatalog>({
     schemaVersion: 1,
@@ -149,23 +189,26 @@ function App({
   const [error, setError] = useState<string | null>(null);
   const [setupChecking, setSetupChecking] = useState(true);
   const [setupReady, setSetupReady] = useState(false);
+  const handleSetupReady = useCallback(() => setSetupReady(true), []);
+  const [assetsRefreshKey, setAssetsRefreshKey] = useState(0);
   const [operationLogs, setOperationLogs] = useState<OperationLogEntry[]>([]);
-  const [operationLogOpen, setOperationLogOpen] = useState(false);
-  const [mysticCodeWarning, setMysticCodeWarning] = useState<string | null>(null);
+  const [bottomPanel, setBottomPanel] = useState<BattleStartPanel | "updateLog">("none");
   const [battleRunStatus, setBattleRunStatus] = useState<BattleRunStatus | null>(null);
   const [battleDailyStatistics, setBattleDailyStatistics] =
     useState<BattleDailyStatistics | null>(null);
-  const [battleRunStatusOpen, setBattleRunStatusOpen] = useState(false);
+  const [skillEditorLayout, setSkillEditorLayout] = useState<SkillEditorLayout>("guided");
   const [battleStartPanel, setBattleStartPanel] = useState<BattleStartPanel>(
     DEFAULT_BATTLE_START_PANEL
   );
   const [availableUpdate, setAvailableUpdate] = useState<Update | null>(null);
-  const [softwareUpdateOpen, setSoftwareUpdateOpen] = useState(false);
   const [updateChecking, setUpdateChecking] = useState(false);
   const [updateInstalling, setUpdateInstalling] = useState(false);
   const [updateProgressText, setUpdateProgressText] = useState<string | null>(null);
   const [updateInstallError, setUpdateInstallError] = useState<string | null>(null);
+  const updateInProgress = useRef(false);
+  const downloadedUpdate = useRef<Update | null>(null);
   const [selfCheckOpen, setSelfCheckOpen] = useState(false);
+  const [deviceResolutionOpen, setDeviceResolutionOpen] = useState(false);
   const [selfCheckLoading, setSelfCheckLoading] = useState(false);
   const [selfCheckStatus, setSelfCheckStatus] = useState<SelfCheckStatus | null>(null);
   const [selfCheckError, setSelfCheckError] = useState<string | null>(null);
@@ -205,8 +248,7 @@ function App({
 
   const handleAutomationStart = useCallback(() => {
     setOperationLogs([]);
-    setBattleRunStatusOpen(false);
-    setOperationLogOpen(true);
+    setBottomPanel("operationLog");
   }, []);
 
   const handleBattleAutomationStart = useCallback(
@@ -222,11 +264,16 @@ function App({
         apRecoveryUsage: { ...EMPTY_AP_RECOVERY_USAGE },
       });
       setOperationLogs([]);
-      setOperationLogOpen(battleStartPanel === "operationLog");
-      setBattleRunStatusOpen(battleStartPanel === "runStatus");
+      setBottomPanel(battleStartPanel);
     },
     [battleStartPanel]
   );
+
+  const handleStopBattle = useCallback(() => {
+    void invoke("stop_automation")
+      .then(() => appendOperationLog("已请求停止自动化"))
+      .catch((error) => appendOperationLog(`停止失败: ${String(error)}`, "warn"));
+  }, [appendOperationLog]);
 
   const handleBattleAutomationStartFailed = useCallback(() => {
     setBattleRunStatus((current) =>
@@ -236,51 +283,63 @@ function App({
     );
   }, []);
 
+  useEffect(() => {
+    const unlisten = listen<number | null>("mcp-battle-started", ({ payload }) =>
+      handleBattleAutomationStart(payload)
+    );
+    return () => { void unlisten.then((fn) => fn()); };
+  }, [handleBattleAutomationStart]);
+
   const handleOperationLogOpenChange = useCallback((open: boolean) => {
-    setOperationLogOpen(open);
-    if (open) setBattleRunStatusOpen(false);
+    setBottomPanel((current) => open ? "operationLog" : current === "operationLog" ? "none" : current);
   }, []);
 
   const handleBattleRunStatusOpenChange = useCallback((open: boolean) => {
-    setBattleRunStatusOpen(open);
-    if (open) setOperationLogOpen(false);
+    setBottomPanel((current) => open ? "runStatus" : current === "runStatus" ? "none" : current);
+  }, []);
+
+  const handleUpdateLogOpenChange = useCallback((open: boolean) => {
+    setBottomPanel((current) => open ? "updateLog" : current === "updateLog" ? "none" : current);
   }, []);
 
   const handleStandaloneAutomationStart = useCallback(() => {
     setOperationLogs([]);
-    setBattleRunStatusOpen(false);
-    setOperationLogOpen(false);
+    setBottomPanel("none");
   }, []);
 
+  useEffect(() => {
+    return () => {
+      if (availableUpdate) void availableUpdate.close().catch(console.error);
+    };
+  }, [availableUpdate]);
+
   const checkForUpdates = useCallback(async (manual: boolean) => {
+    if (updateInProgress.current) return;
+    updateInProgress.current = true;
     setUpdateChecking(true);
     setUpdateProgressText(null);
-    if (manual) {
-      handleOperationLogOpenChange(true);
-    }
-    appendOperationLog("正在检查更新…");
     try {
-      const update = await check();
+      const update = await checkApplicationUpdate();
+      downloadedUpdate.current = null;
+      setAvailableUpdate(update);
+      setUpdateInstallError(null);
       if (update) {
-        setAvailableUpdate(update);
-        handleOperationLogOpenChange(true);
-        if (manual) {
-          setUpdateInstallError(null);
-          setSoftwareUpdateOpen(true);
-        }
-        appendOperationLog(
-          `发现新版本 ${update.version}（当前 ${update.currentVersion}）`
-        );
+        handleUpdateLogOpenChange(true);
       } else {
-        setAvailableUpdate(null);
-        appendOperationLog("当前已是最新版本");
+        handleUpdateLogOpenChange(false);
+        if (manual) {
+          handleOperationLogOpenChange(true);
+          appendOperationLog("当前已是最新版本");
+        }
       }
     } catch (err) {
-      appendOperationLog(`检查更新失败: ${String(err)}`);
+      if (manual) handleOperationLogOpenChange(true);
+      appendOperationLog(`检查更新失败: ${String(err)}`, "warn");
     } finally {
+      updateInProgress.current = false;
       setUpdateChecking(false);
     }
-  }, [appendOperationLog, handleOperationLogOpenChange]);
+  }, [appendOperationLog, handleOperationLogOpenChange, handleUpdateLogOpenChange]);
 
   const runSelfCheck = useCallback(async () => {
     setSelfCheckOpen(true);
@@ -313,12 +372,11 @@ function App({
   }, [appendOperationLog, handleOperationLogOpenChange]);
 
   const handleInstallUpdate = useCallback(async () => {
-    if (!availableUpdate || updateInstalling) return;
+    if (!availableUpdate || updateInProgress.current) return;
+    updateInProgress.current = true;
     setUpdateInstalling(true);
     setUpdateInstallError(null);
-    handleOperationLogOpenChange(true);
-    setUpdateProgressText("准备下载");
-    appendOperationLog(`开始下载更新 ${availableUpdate.version}…`);
+    handleUpdateLogOpenChange(true);
 
     let downloaded = 0;
     const formatProgress = (event: DownloadEvent) => {
@@ -333,22 +391,38 @@ function App({
         setUpdateProgressText(`${(downloaded / 1024 / 1024).toFixed(1)} MB`);
         return;
       }
-      setUpdateProgressText("正在安装");
+      setUpdateProgressText("下载完成，准备安装");
     };
 
+    let updating = false;
     try {
-      await availableUpdate.downloadAndInstall(formatProgress);
+      if (downloadedUpdate.current !== availableUpdate) {
+        setUpdateProgressText("准备下载");
+        appendOperationLog(`开始下载更新 ${availableUpdate.version}…`);
+        await availableUpdate.download(formatProgress);
+        downloadedUpdate.current = availableUpdate;
+      }
+      setUpdateProgressText("准备安装");
+      await invoke("begin_application_update");
+      updating = true;
+      setUpdateProgressText("正在安装");
+      await availableUpdate.install();
       appendOperationLog("更新已安装，重启软件后生效");
+      downloadedUpdate.current = null;
       setAvailableUpdate(null);
       setUpdateProgressText(null);
-      setSoftwareUpdateOpen(false);
+      handleOperationLogOpenChange(true);
     } catch (err) {
       appendOperationLog(`安装更新失败: ${String(err)}`);
       setUpdateInstallError(String(err));
     } finally {
+      if (updating) {
+        await invoke("finish_application_update").catch(console.error);
+      }
+      updateInProgress.current = false;
       setUpdateInstalling(false);
     }
-  }, [appendOperationLog, availableUpdate, handleOperationLogOpenChange, updateInstalling]);
+  }, [appendOperationLog, availableUpdate, handleOperationLogOpenChange, handleUpdateLogOpenChange]);
 
   useEffect(() => {
     const listenerGeneration = ++automationListenerGenerationRef.current;
@@ -362,17 +436,10 @@ function App({
         event.payload.attack ?? null,
         event.payload.action ?? null,
       );
-      if (
-        event.payload.level === "warn" &&
-        event.payload.currentScreen === "TeamConfirm" &&
-        event.payload.message.includes("御主礼装")
-      ) {
-        setMysticCodeWarning(event.payload.message);
-      }
       setBattleRunStatus((current) => {
         if (current == null) return current;
         const { status } = event.payload;
-        if (status === "starting" || status === "running") {
+        if (status === "starting" || status === "running" || status === "paused") {
           return { ...current, phase: status, endedAtMs: null };
         }
         if (current.endedAtMs != null) return current;
@@ -429,6 +496,10 @@ function App({
         appendOperationLog(event.payload.message, event.payload.level ?? "info");
       }
     );
+    const unlistenOperation = listen<OperationLogEvent>("operation-log", (event) => {
+      if (!isCurrentListenerGeneration()) return;
+      appendOperationLog(event.payload.message, event.payload.level);
+    });
     const unlistenOperationDebug = listen<OperationDebugEvent>(
       "operation-debug-log",
       (event) => {
@@ -446,6 +517,7 @@ function App({
       unlistenCraftEssenceEnhancement.then((fn) => fn());
       unlistenFriendPointSummon.then((fn) => fn());
       unlistenOperationDebug.then((fn) => fn());
+      unlistenOperation.then((fn) => fn());
     };
   }, [appendOperationLog]);
 
@@ -489,12 +561,17 @@ function App({
       void runSelfCheck();
     });
     const unlistenResourceManager = listen("resource-manager-requested", () => {
+      if (isNavigationLocked()) return;
       setSettingsSection("resources");
       setSettingsOpen(true);
     });
     const unlistenSaveAdbScreenshot = listen("save-adb-screenshot-requested", () => {
       void saveAdbScreenshot();
     });
+    const unlistenDeviceResolution = listen("device-resolution-requested", () => {
+      setDeviceResolutionOpen(true);
+    });
+    const unlistenPacketCapture = listen("packet-capture-requested", handleOpenPacketCapture);
 
     return () => {
       cancelled = true;
@@ -502,43 +579,65 @@ function App({
       unlistenSelfCheck.then((fn) => fn());
       unlistenResourceManager.then((fn) => fn());
       unlistenSaveAdbScreenshot.then((fn) => fn());
+      unlistenDeviceResolution.then((fn) => fn());
+      unlistenPacketCapture.then((fn) => fn());
     };
-  }, [checkForUpdates, runSelfCheck, saveAdbScreenshot]);
+  }, [checkForUpdates, runSelfCheck, saveAdbScreenshot, isNavigationLocked, handleOpenPacketCapture]);
 
   useEffect(() => {
     let cancelled = false;
-    Promise.all([
-      invoke<RuntimeStatus>("get_runtime_status"),
-      invoke<AssetBundleStatus>("get_asset_bundle_status"),
-    ])
-      .then(([runtime, assets]) => {
-        if (cancelled) return;
-        setSetupReady(runtime.installed && assets.installed);
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        setError(String(err));
-        setSetupReady(false);
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setSetupChecking(false);
-        }
-      });
+    let request = 0;
+    let refreshCatalogs = false;
+    const refreshResources = (assetsChanged = false) => {
+      refreshCatalogs ||= assetsChanged;
+      const currentRequest = ++request;
+      void Promise.all([
+        invoke<RuntimeStatus>("get_runtime_status"),
+        invoke<AssetBundleStatus>("get_asset_bundle_status"),
+      ])
+        .then(([runtime, assets]) => {
+          if (cancelled || currentRequest !== request) return;
+          setSetupReady(runtime.installed && assets.installed);
+          if (refreshCatalogs) {
+            refreshCatalogs = false;
+            setAssetsRefreshKey((key) => key + 1);
+          }
+        })
+        .catch((err) => {
+          if (cancelled || currentRequest !== request) return;
+          setError(String(err));
+          setSetupReady(false);
+        })
+        .finally(() => {
+          if (!cancelled && currentRequest === request) setSetupChecking(false);
+        });
+    };
+    const unlisten = listen("catalogs-updated", () => refreshResources(true));
+    const unlistenRuntime = listen("runtime-updated", () => refreshResources());
+    refreshResources();
     return () => {
       cancelled = true;
+      void unlisten.then((stop) => stop());
+      void unlistenRuntime.then((stop) => stop());
     };
   }, []);
 
   useEffect(() => {
-    if (!setupReady) return;
+    if (!setupReady || !server) return;
+    let active = true;
     void invoke<MysticCode[]>("get_mystic_codes")
-      .then((value) => setMysticCodes(value ?? []))
+      .then((value) => {
+        if (active) setMysticCodes(value ?? []);
+      })
       .catch((err) => {
+        if (!active) return;
         console.warn("御主礼装资源不可用", err);
         setMysticCodes([]);
       });
-  }, [setupReady]);
+    return () => {
+      active = false;
+    };
+  }, [setupReady, assetsRefreshKey, server]);
 
   useEffect(() => {
     if (!startupReady) return;
@@ -547,28 +646,38 @@ function App({
       .catch((error) => console.warn("无法读取主页立绘设置", error));
   }, [startupReady]);
 
-  // Load both static catalogs in parallel. The CE catalog is small (just
-  // id/name) and shared across all projects, so caching it on the App
-  // component keeps the team-builder picker instant.
+  // Catalogs are supplied by the installed resource pack.
   useEffect(() => {
-    Promise.all([
+    if (!startupReady || !setupReady || !server) return;
+    let active = true;
+    void Promise.all([
       invoke<Servant[]>("get_servants"),
       invoke<CraftEssence[]>("get_craft_essences"),
     ])
       .then(([s, ce]) => {
+        if (!active) return;
         setServants(s);
         setCraftEssences(ce);
+        setError(null);
       })
-      .catch((err) => setError(String(err)))
-      .finally(() => setLoading(false));
-  }, []);
+      .catch((err) => {
+        if (active) setError(String(err));
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [startupReady, setupReady, assetsRefreshKey, server]);
 
   const persistActiveProjectId = useCallback((id: string | null) => {
     void invoke("set_active_project_id", { activeProjectId: id }).catch(console.error);
   }, []);
 
   const handleProjectSelect = useCallback(
-    (id: string) => {
+    (id: string | null) => {
+      activeProjectIdRef.current = id;
       setActiveProjectId(id);
       persistActiveProjectId(id);
     },
@@ -576,12 +685,14 @@ function App({
   );
 
   const refreshProjects = useCallback(async () => {
+    const refreshId = ++projectRefreshIdRef.current;
     const [list, catalog, savedActiveProjectId, definitions] = await Promise.all([
       invoke<Project[]>("list_projects"),
       invoke<ProjectCatalog>("get_project_catalog"),
       invoke<string | null>("get_active_project_id"),
       invoke<GrandClassDefinition[]>("get_grand_class_definitions"),
     ]);
+    if (refreshId !== projectRefreshIdRef.current) return;
     setProjects(list);
     setProjectCatalog(
       catalog ?? {
@@ -591,29 +702,37 @@ function App({
       },
     );
     setGrandClassDefinitions(definitions ?? []);
-    if (list.length > 0) {
-      const savedProject = list.find((project) => project.id === savedActiveProjectId);
-      const nextActiveProjectId = savedProject?.id ?? list[0].id;
-      setActiveProjectId(nextActiveProjectId);
-      if (nextActiveProjectId !== savedActiveProjectId) {
-        persistActiveProjectId(nextActiveProjectId);
-      }
-    } else {
-      setActiveProjectId(null);
-      if (savedActiveProjectId != null) {
-        persistActiveProjectId(null);
-      }
+    const currentId = activeProjectIdRef.current;
+    if (currentId != null && list.some((project) => project.id === currentId)) return;
+    const savedProject = list.find((project) => project.id === savedActiveProjectId);
+    const nextId = savedProject?.id ?? list[0]?.id ?? null;
+    activeProjectIdRef.current = nextId;
+    setActiveProjectId(nextId);
+    if (nextId !== savedActiveProjectId) {
+      persistActiveProjectId(nextId);
     }
   }, [persistActiveProjectId]);
 
-  // Load the project list once at startup so the team-builder can read/write
+  // Load the project list at startup so the team-builder can read/write
   // `supportServantId` directly off the active project. The active project id
   // is also backend-owned, so app restarts reopen the last chosen lineup.
   useEffect(() => {
-    void refreshProjects().catch(console.error);
-  }, [refreshProjects]);
+    if (!startupReady) return;
+    void invoke("ensure_default_project").then(refreshProjects).catch(console.error);
+  }, [refreshProjects, startupReady]);
 
   useEffect(() => {
+    if (!startupReady) return;
+    const unlisten = listen("external-projects-updated", () => {
+      void refreshProjects().catch(console.error);
+    });
+    return () => { void unlisten.then((fn) => fn()); };
+  }, [refreshProjects, startupReady]);
+
+  useEffect(() => {
+    void invoke<SkillEditorLayout>("get_skill_editor_layout")
+      .then(value => { if (value === "guided" || value === "simple") setSkillEditorLayout(value); })
+      .catch(console.error);
     void invoke<BattleStartPanel>("get_battle_start_panel")
       .then((value) => setBattleStartPanel(normalizeBattleStartPanel(value)))
       .catch(console.error);
@@ -626,10 +745,26 @@ function App({
 
   // Persist a project mutation through the backend and refresh local state.
   // The team-builder support slot and party slots both flow through this.
-  const handleUpdateProject = useCallback(async (next: Project) => {
-    const saved = await invoke<Project>("update_project", { project: next });
-    setProjects((prev) => prev.map((p) => (p.id === saved.id ? saved : p)));
-  }, []);
+  const handleUpdateProject = useCallback((next: Project) =>
+    projectWrites.current.track(next.id, "project", async () => {
+      const saved = await invoke<Project>("update_project", { project: next });
+      setProjects((prev) => prev.map((p) => (p.id === saved.id ? saved : p)));
+    }), []);
+
+  const handleSaveProjectThreshold = useCallback((projectId: string, key: ThresholdKey, value: number | null) =>
+    projectWrites.current.track(projectId, `threshold:${key}`, async () => {
+      const saved = await invoke<Project>("set_project_recognition_threshold", { projectId, key, value });
+      setProjects((prev) => prev.map((project) => project.id === saved.id ? saved : project));
+    }), []);
+
+  const handleUpdateOwnedGrandSlot = useCallback((
+    projectId: string, slotId: string, servantId: number, change: OwnedGrandSlotChange,
+  ) => projectWrites.current.track(projectId, `owned-grand:${slotId}:${change.type}`, async () => {
+    const saved = await invoke<Project>("update_owned_grand_slot", {
+      projectId, slotId, servantId, change,
+    });
+    setProjects((prev) => prev.map((project) => project.id === saved.id ? saved : project));
+  }), []);
 
   // Derive the SlotItem array shown by ContentGrid from the active project.
   // The backend owns slot order + servant ids; here we just rehydrate the
@@ -710,41 +845,44 @@ function App({
         next,
         activeProject.supportServantId
       );
-      void handleUpdateProject({ ...activeProject, slots: projectSlots, grandCardStrategy, grandServants });
       const previousPartyMembers = derivePartyMembers(slots, activeProject, servants);
       const nextPartyMembers = derivePartyMembers(
-        next,
-        { ...activeProject, slots: projectSlots },
-        servants
+        next, { ...activeProject, slots: projectSlots }, servants
       );
-      void invoke<AdvancedBattleScene[]>("load_advanced_battle_scenes", {
-        projectId: activeProject.id,
-      })
-        .then((scenes) => {
-          if (scenes.length === 0) return;
-          const relocatedScenes = scenes.map((scene) =>
-            relocateAdvancedBattleSceneMembers(scene, previousPartyMembers, nextPartyMembers)
-          );
-          return invoke("save_advanced_battle_scenes", {
-            projectId: activeProject.id,
-            scenes: relocatedScenes,
-          });
-        })
-        .catch(console.error);
-      void invoke<BattleScene[]>("load_battle_scenes", {
-        projectId: activeProject.id,
-      })
-        .then((scenes) => {
-          if (scenes.length === 0) return;
-          const relocatedScenes = scenes.map((scene) =>
-            relocateBattleSceneMembers(scene, previousPartyMembers, nextPartyMembers)
-          );
-          return invoke("save_battle_scenes", {
-            projectId: activeProject.id,
-            scenes: relocatedScenes,
-          });
-        })
-        .catch(console.error);
+      void projectWrites.current.track(activeProject.id, "formation", async () => {
+        const results = await Promise.allSettled([
+          handleUpdateProject({ ...activeProject, slots: projectSlots, grandCardStrategy, grandServants }),
+          invoke<AdvancedBattleScene[]>("load_advanced_battle_scenes", { projectId: activeProject.id })
+            .then((scenes) => {
+              if (scenes.length === 0) return;
+              return invoke("save_advanced_battle_scenes", {
+                projectId: activeProject.id,
+                scenes: scenes.map((scene) => {
+                  const relocated = relocateAdvancedBattleSceneMembers(scene, previousPartyMembers, nextPartyMembers);
+                  return {
+                    ...relocated,
+                    turns: relocated.turns?.map(turn => ({
+                      ...turn,
+                      grandCardStrategy: relocateGrandCardStrategySlots(
+                        turn.grandCardStrategy, next, activeProject.supportServantId
+                      ),
+                    })),
+                  };
+                }),
+              });
+            }),
+          invoke<BattleScene[]>("load_battle_scenes", { projectId: activeProject.id })
+            .then((scenes) => {
+              if (scenes.length === 0) return;
+              return invoke("save_battle_scenes", {
+                projectId: activeProject.id,
+                scenes: scenes.map((scene) => relocateBattleSceneMembers(scene, previousPartyMembers, nextPartyMembers)),
+              });
+            }),
+        ]);
+        const failed = results.find((result) => result.status === "rejected");
+        if (failed?.status === "rejected") throw failed.reason;
+      }).catch(console.error);
     },
     [activeProject, handleUpdateProject, servants, slots]
   );
@@ -797,12 +935,11 @@ function App({
     invoke<Project>("create_project", { name, advancedMode, grandClass, groupId })
       .then((p) => {
         setProjects((prev) => [...prev, p]);
-        setActiveProjectId(p.id);
-        persistActiveProjectId(p.id);
+        handleProjectSelect(p.id);
         void refreshProjectCatalog();
       })
       .catch(console.error);
-  }, [persistActiveProjectId, refreshProjectCatalog]);
+  }, [handleProjectSelect, refreshProjectCatalog]);
 
   const handleRenameProject = useCallback(
     (id: string, name: string) => {
@@ -817,12 +954,11 @@ function App({
     invoke<Project>("duplicate_project", { sourceId: id, name })
       .then((p) => {
         setProjects((prev) => [...prev, p]);
-        setActiveProjectId(p.id);
-        persistActiveProjectId(p.id);
+        handleProjectSelect(p.id);
         void refreshProjectCatalog();
       })
       .catch(console.error);
-  }, [persistActiveProjectId, refreshProjectCatalog]);
+  }, [handleProjectSelect, refreshProjectCatalog]);
 
   const handleDeleteProject = useCallback(
     (id: string) => {
@@ -832,8 +968,7 @@ function App({
             const next = prev.filter((p) => p.id !== id);
             if (activeProjectId === id) {
               const nextActiveProjectId = next.length > 0 ? next[0].id : null;
-              setActiveProjectId(nextActiveProjectId);
-              persistActiveProjectId(nextActiveProjectId);
+              handleProjectSelect(nextActiveProjectId);
             }
             return next;
           });
@@ -841,7 +976,7 @@ function App({
         })
         .catch(console.error);
     },
-    [activeProjectId, persistActiveProjectId, refreshProjectCatalog]
+    [activeProjectId, handleProjectSelect, refreshProjectCatalog]
   );
 
   const handleCreateProjectGroup = useCallback(async (name: string) => {
@@ -887,25 +1022,33 @@ function App({
   );
 
   const handleGotoRunSettings = useCallback(() => {
+    if (!activeProject || commandBusy) return;
     setView("battle");
-  }, []);
+  }, [activeProject, commandBusy]);
 
   const handleProjectsImported = useCallback((importedProjects: Project[]) => {
     void refreshProjects()
       .then(() => {
         const firstImported = importedProjects[0];
         if (firstImported) {
-          setActiveProjectId(firstImported.id);
-          persistActiveProjectId(firstImported.id);
+          handleProjectSelect(firstImported.id);
         }
       })
       .catch(console.error);
-  }, [persistActiveProjectId, refreshProjects]);
+  }, [handleProjectSelect, refreshProjects]);
+
+  const handleFormationImported = useCallback((project: Project) => {
+    setProjects((previous) => [...previous.filter((item) => item.id !== project.id), project]);
+    handleProjectSelect(project.id);
+    setSettingsOpen(false);
+    setView("team");
+    void refreshProjectCatalog().catch(console.error);
+  }, [handleProjectSelect, refreshProjectCatalog]);
 
   const handleOpenDebug = useCallback(() => {
-    if (!featureToggles.cvDebug) return;
+    if (!featureToggles.cvDebug || isNavigationLocked()) return;
     setView("debug");
-  }, []);
+  }, [isNavigationLocked]);
 
   const handleOpenCraftEssenceEnhancement = useCallback(() => {
     if (!featureToggles.craftEssenceEnhancement) return;
@@ -923,9 +1066,10 @@ function App({
   }, []);
 
   const handleOpenSettings = useCallback(() => {
+    if (isNavigationLocked()) return;
     setSettingsSection("basic");
     setSettingsOpen(true);
-  }, []);
+  }, [isNavigationLocked]);
 
   const handleOpenProjectSettings = useCallback(() => {
     if (!activeProject) return;
@@ -939,8 +1083,9 @@ function App({
   }, []);
 
   const handleOpenHome = useCallback(() => {
+    if (isNavigationLocked()) return;
     setView("home");
-  }, []);
+  }, [isNavigationLocked]);
 
   const handleSelectHomeFigure = useCallback(async (id: number) => {
     const savedId = await invoke<number>("set_home_master_figure_id", { id });
@@ -948,12 +1093,17 @@ function App({
   }, []);
 
   const handleGotoCommand = useCallback(() => {
+    if (!activeProject) return;
     setView("command");
-  }, []);
+  }, [activeProject]);
 
   const handleBackToTeam = useCallback(() => {
     setView("team");
   }, []);
+
+  const deviceResolutionDialog = (
+    <DeviceResolutionDialog open={deviceResolutionOpen} onOpenChange={setDeviceResolutionOpen} onLogEntry={appendOperationLog} />
+  );
 
   if (setupChecking) {
     return (
@@ -968,36 +1118,7 @@ function App({
           error={selfCheckError}
           onOpenChange={setSelfCheckOpen}
         />
-      </Flex>
-    );
-  }
-
-  if (!setupReady) {
-    return (
-      <Flex direction="column" className="app-root" data-theme={theme}>
-        <ObservatoryBackground density="minimal" />
-        {!settingsOpen && <SetupPage onReady={() => setSetupReady(true)} />}
-        <SettingsPage
-          open={settingsOpen}
-          section={settingsSection}
-          onOpenChange={setSettingsOpen}
-          onSectionChange={setSettingsSection}
-          onProjectsImported={handleProjectsImported}
-          onBattleStartPanelChange={setBattleStartPanel}
-          colorTheme={colorTheme}
-          colorThemeError={colorThemeError}
-          onColorThemeReload={onColorThemeReload}
-          onColorThemeChange={onColorThemeChange}
-          mysticCodeGender={mysticCodeGender}
-          onMysticCodeGenderChange={onMysticCodeGenderChange}
-        />
-        <SelfCheckDialog
-          open={selfCheckOpen}
-          loading={selfCheckLoading}
-          status={selfCheckStatus}
-          error={selfCheckError}
-          onOpenChange={setSelfCheckOpen}
-        />
+        {deviceResolutionDialog}
       </Flex>
     );
   }
@@ -1005,8 +1126,8 @@ function App({
   return (
     <Flex direction="column" className="app-root" data-theme={theme}>
       <ObservatoryBackground
-        composition={!settingsOpen && view === "home" ? "home" : "observatory"}
-        density={settingsOpen || view === "command" ? "minimal" : "observatory"}
+        composition={setupReady && !settingsOpen && view === "home" ? "home" : "observatory"}
+        density={!setupReady || settingsOpen || view === "command" ? "minimal" : "observatory"}
       />
       <Flex className="app-container">
         <Box className="main-content">
@@ -1016,8 +1137,10 @@ function App({
               section={settingsSection}
               onOpenChange={setSettingsOpen}
               onSectionChange={setSettingsSection}
+              onNavigationLockChange={handleResourcesNavigationLockChange}
               onProjectsImported={handleProjectsImported}
               onBattleStartPanelChange={setBattleStartPanel}
+              onSkillEditorLayoutChange={setSkillEditorLayout}
               colorTheme={colorTheme}
               colorThemeError={colorThemeError}
               onColorThemeReload={onColorThemeReload}
@@ -1028,7 +1151,11 @@ function App({
           )}
           {/* Keep task pages subscribed to runtime events while settings cover them. */}
           <Box style={{ display: settingsOpen ? "none" : "contents" }}>
-          {view === "home" ? (
+          {view === "packetCapture" ? (
+            <PacketCapturePage server={server} onBack={handleOpenHome} onNavigationLockChange={handlePacketCaptureNavigationLockChange} />
+          ) : !setupReady ? (
+            !settingsOpen && <SetupPage onReady={handleSetupReady} onExitBlockedChange={handleResourcesNavigationLockChange} />
+          ) : view === "home" ? (
             <HomePage
               mysticCodes={mysticCodes}
               figureId={homeMasterFigureId}
@@ -1039,8 +1166,11 @@ function App({
               onSelectFigure={handleSelectHomeFigure}
               onOpenTeam={handleBackToConfig}
               onOpenSummon={handleOpenFriendPointSummon}
+              onOpenPacketCapture={handleOpenPacketCapture}
+              onOpenLotteryDraw={() => setView("lotteryDraw")}
               onOpenCraftEssenceEnhancement={handleOpenCraftEssenceEnhancement}
               onOpenRankUpQuest={handleOpenRankUpQuest}
+              onOpenInterlude={() => setView("interlude")}
             />
           ) : view === "battle" ? (
             <BattlePage
@@ -1061,6 +1191,8 @@ function App({
               onReorderProjectGroups={handleReorderProjectGroups}
               onReorderProjectsInGroup={handleReorderProjectsInGroup}
               onOpenProjectSettings={handleOpenProjectSettings}
+              beforeShare={beforeFormationShare}
+              onFormationImported={handleFormationImported}
               onUpdateProject={handleUpdateProject}
               onBack={handleGotoCommand}
               onOpenHome={handleOpenHome}
@@ -1069,11 +1201,29 @@ function App({
               onLogEntry={appendOperationLog}
               battleRunStatus={battleRunStatus}
             />
-          ) : view === "rankUpQuest" && featureToggles.rankUpQuest ? (
+          ) : (view === "rankUpQuest" && featureToggles.rankUpQuest) || view === "interlude" ? (
             <RankUpQuestPage
+              key={view}
+              interlude={view === "interlude"}
+              server={server}
               projects={projects}
+              projectCatalog={projectCatalog}
+              grandClassDefinitions={grandClassDefinitions}
               activeProjectId={activeProjectId}
               onProjectSelect={handleProjectSelect}
+              onCreateProject={handleCreateProject}
+              onRenameProject={handleRenameProject}
+              onDuplicateProject={handleDuplicateProject}
+              onDeleteProject={handleDeleteProject}
+              onCreateProjectGroup={handleCreateProjectGroup}
+              onRenameProjectGroup={handleRenameProjectGroup}
+              onDeleteProjectGroup={handleDeleteProjectGroup}
+              onMoveProjectToGroup={handleMoveProjectToGroup}
+              onReorderProjectGroups={handleReorderProjectGroups}
+              onReorderProjectsInGroup={handleReorderProjectsInGroup}
+              onOpenProjectSettings={handleOpenProjectSettings}
+              beforeShare={beforeFormationShare}
+              onFormationImported={handleFormationImported}
               onBack={handleOpenHome}
               onAutomationStart={() => handleBattleAutomationStart(null)}
               onAutomationStartFailed={handleBattleAutomationStartFailed}
@@ -1100,9 +1250,13 @@ function App({
               onAutomationStart={handleStandaloneAutomationStart}
               onLogEntry={appendOperationLog}
             />
+          ) : view === "lotteryDraw" ? (
+            <LotteryDrawPage onBack={handleOpenHome} />
           ) : view === "debug" && featureToggles.cvDebug ? (
             <DebugPage
               onBack={handleBackToConfig}
+              server={server}
+              assetRevision={assetsRefreshKey}
               servants={servants}
               craftEssences={craftEssences}
               defaultCardServantIds={partyServantIds}
@@ -1111,6 +1265,11 @@ function App({
             <Box className={`main-content-inner workspace-page ${view === "command" ? "command-stage" : "formation-stage"}`}>
               <PageHeader title={view === "command" ? "指令" : "编队"} english={view === "command" ? "COMMAND" : "FORMATION"} onBack={view === "command" ? handleBackToTeam : handleOpenHome} backLabel={view === "command" ? "返回队伍" : "主页"} backDisabled={view === "command" && commandBusy}>
               <ProjectBar
+                autofill={view === "team" && server ? { server, assetRevision: assetsRefreshKey, servants, craftEssences, openCapture: handleOpenPacketCapture,
+                  applied: (saved) => setProjects((current) => current.map((p) => p.id === saved.id ? saved : p)),
+                } : undefined}
+                beforeShare={beforeFormationShare}
+                onFormationImported={handleFormationImported}
                 headerStyle
                 disabled={view === "command" && commandBusy}
                 projects={projects}
@@ -1154,6 +1313,7 @@ function App({
               ) : view === "command" ? (
                 <>
                   <CommandEditor
+                    skillEditorLayout={skillEditorLayout}
                     homeMasterCode={mysticCodes.find(code => code.id === homeMasterFigureId) ?? null}
                     mysticCodeGender={mysticCodeGender}
                     onBusyChange={setCommandBusy}
@@ -1178,10 +1338,6 @@ function App({
                       if (!activeProject) return;
                       return handleUpdateProject({ ...activeProject, grandServants });
                     }}
-                    onGrandCardStrategyChange={(grandCardStrategy) => {
-                      if (!activeProject) return;
-                      return handleUpdateProject({ ...activeProject, grandCardStrategy });
-                    }}
                   />
                   <Flex justify="between" align="center" className="page-footer">
                     <MysticCodeSelector expanded disabled={commandBusy} codes={mysticCodes} selectedId={activeProject?.mysticCodeId ?? null} gender={mysticCodeGender} onSelect={id => {
@@ -1204,6 +1360,7 @@ function App({
                         activeProject={activeProject}
                         grandClassDefinitions={grandClassDefinitions}
                         onUpdateActiveProject={handleUpdateProject}
+                        onUpdateOwnedGrandSlot={handleUpdateOwnedGrandSlot}
                       />
                     </Box>
                   </Box>
@@ -1231,7 +1388,7 @@ function App({
                       />
                     </Flex>
                     <Flex align="center" gap="3">
-                      <TaskActionButton label="指令设置" eyebrow="NEXT" onClick={handleGotoCommand} />
+                      <TaskActionButton label="指令设置" eyebrow="NEXT" onClick={handleGotoCommand} disabled={!activeProject} />
                     </Flex>
                   </Flex>
                 </>
@@ -1242,6 +1399,8 @@ function App({
         </Box>
       </Flex>
       <StatusBar
+        onServerChange={setServer}
+        navigationDisabled={navigationLocked}
         onOpenSettings={handleOpenSettings}
         onOpenDebug={featureToggles.cvDebug ? handleOpenDebug : undefined}
         theme={theme}
@@ -1249,42 +1408,26 @@ function App({
         onThemeChange={onThemeChange}
         operationLogs={operationLogs}
         servants={servants}
-        operationLogOpen={operationLogOpen}
+        operationLogOpen={bottomPanel === "operationLog"}
         onOperationLogOpenChange={handleOperationLogOpenChange}
         battleRunStatus={battleRunStatus}
         battleDailyStatistics={battleDailyStatistics}
-        battleRunStatusOpen={battleRunStatusOpen}
+        battleRunStatusOpen={bottomPanel === "runStatus"}
         onBattleRunStatusOpenChange={handleBattleRunStatusOpenChange}
-        updateAvailable={availableUpdate != null}
+        onStopBattle={handleStopBattle}
+        availableUpdate={availableUpdate}
+        updateLogOpen={bottomPanel === "updateLog"}
+        onUpdateLogOpenChange={handleUpdateLogOpenChange}
+        updateInstallError={updateInstallError}
         updateChecking={updateChecking}
         updateInstalling={updateInstalling}
         updateProgressText={updateProgressText}
         onInstallUpdate={handleInstallUpdate}
         onLogEntry={appendOperationLog}
       />
-      <AlertDialog.Root
-        open={mysticCodeWarning != null}
-        onOpenChange={(open) => {
-          if (!open) setMysticCodeWarning(null);
-        }}
-      >
-        <AlertDialog.Content maxWidth="460px">
-          <AlertDialog.Title>御主礼装检查</AlertDialog.Title>
-          <AlertDialog.Description size="2">
-            {mysticCodeWarning}
-            <br />
-            自动化已自动停止；请换好礼装后重新开始任务。
-          </AlertDialog.Description>
-          <Flex justify="end" gap="3" mt="4">
-            <AlertDialog.Action>
-              <Button type="button" onClick={() => setMysticCodeWarning(null)}>
-                知道了
-              </Button>
-            </AlertDialog.Action>
-          </Flex>
-        </AlertDialog.Content>
-      </AlertDialog.Root>
+      <TeamVerificationDialog />
       <ProjectSettingsDialog
+        onSaveThreshold={handleSaveProjectThreshold}
         open={projectSettingsOpen}
         project={activeProject}
         onOpenChange={setProjectSettingsOpen}
@@ -1297,16 +1440,7 @@ function App({
         error={selfCheckError}
         onOpenChange={setSelfCheckOpen}
       />
-      <SoftwareUpdateDialog
-        open={softwareUpdateOpen}
-        currentVersion={availableUpdate?.currentVersion ?? null}
-        version={availableUpdate?.version ?? null}
-        installing={updateInstalling}
-        progressText={updateProgressText}
-        error={updateInstallError}
-        onOpenChange={setSoftwareUpdateOpen}
-        onInstall={handleInstallUpdate}
-      />
+      {deviceResolutionDialog}
     </Flex>
   );
 }

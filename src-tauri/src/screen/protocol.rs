@@ -14,6 +14,7 @@ pub(super) enum SidecarCommand {
     FindElement,
     FindElementByName,
     FindEnhancementServantGrid,
+    FindInterludeRows,
     FindItemGrid,
     FindNoblePhantasms,
     FindRankUpQuestRows,
@@ -33,13 +34,16 @@ pub(super) enum SidecarCommand {
     ReadCraftEssenceMainTarget,
     ReadLevelDigits,
     ReadRegionLuma,
+    RecognizeOwnedGrandCe,
     ReleaseOcr,
     SetDigitRecognitionMode,
     SetSequenceRecognitionMode,
     SetServer,
     StartStream,
     StopStream,
+    ScrcpyTouch,
     VerifySupportCe,
+    VerifyTeamSlots,
 }
 
 pub(super) fn request(

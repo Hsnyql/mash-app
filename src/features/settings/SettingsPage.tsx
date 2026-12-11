@@ -1,25 +1,32 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Box, Button, Text } from "@radix-ui/themes";
 import { PageHeader } from "../../components/common/PageHeader";
-import { SectionHeading } from "../../components/common/SectionHeading";
 import { invoke } from "../../tauri";
 import { featureToggles } from "../../featureToggles";
-import type { BattleStartPanel, MysticCodeGender } from "../../types/appUiSettings";
+import type { BattleStartPanel, MysticCodeGender, SkillEditorLayout } from "../../types/appUiSettings";
 import type { Project } from "../../types/project";
 import type { AppColorTheme } from "../../types/theme";
 import { SettingsDataManagementPage } from "./SettingsDataManagementPage";
 import { SettingsBasicPage } from "./SettingsBasicPage";
+import { SettingsAdvancedPage } from "./SettingsAdvancedPage";
 import { SettingsRecognitionPage } from "./SettingsRecognitionPage";
 import { SettingsResourcesPage } from "./SettingsResourcesPage";
 import { SettingsSelfCheckPage } from "./SettingsSelfCheckPage";
 import { SettingsDebugPage } from "./SettingsDebugPage";
+import { SettingsMcpPage } from "./SettingsMcpPage";
+import { SettingsStoragePage } from "./SettingsStoragePage";
+import { SettingsProfilesPage } from "./SettingsProfilesPage";
 
 export type SettingsSection =
   | "basic"
+  | "advanced"
   | "selfCheck"
   | "resources"
+  | "storage"
   | "dataManagement"
+  | "profiles"
   | "recognition"
+  | "mcp"
   | "debug";
 
 interface SettingsPageProps {
@@ -27,7 +34,9 @@ interface SettingsPageProps {
   section: SettingsSection;
   onOpenChange: (open: boolean) => void;
   onSectionChange: (section: SettingsSection) => void;
+  onNavigationLockChange?: (locked: boolean) => void;
   onProjectsImported?: (projects: Project[]) => void;
+  onSkillEditorLayoutChange?: (value: SkillEditorLayout) => void;
   onBattleStartPanelChange?: (value: BattleStartPanel) => void;
   mysticCodeGender?: MysticCodeGender;
   onMysticCodeGenderChange?: (value: MysticCodeGender) => void;
@@ -39,7 +48,7 @@ interface SettingsPageProps {
 
 type SettingsRenderProps = Pick<
   SettingsPageProps,
-  "onProjectsImported" | "onBattleStartPanelChange" | "mysticCodeGender" | "onMysticCodeGenderChange" | "colorTheme" | "onColorThemeChange" | "colorThemeError" | "onColorThemeReload"
+  "onProjectsImported" | "onSkillEditorLayoutChange" | "onBattleStartPanelChange" | "mysticCodeGender" | "onMysticCodeGenderChange" | "colorTheme" | "onColorThemeChange" | "colorThemeError" | "onColorThemeReload"
 > & {
   onResourcesExitBlockedChange: (blocked: boolean) => void;
 };
@@ -62,10 +71,17 @@ const navItems: Array<{
         onColorThemeReload={props.onColorThemeReload}
         onColorThemeChange={props.onColorThemeChange}
         onBattleStartPanelChange={props.onBattleStartPanelChange}
+        onSkillEditorLayoutChange={props.onSkillEditorLayoutChange}
         mysticCodeGender={props.mysticCodeGender}
         onMysticCodeGenderChange={props.onMysticCodeGenderChange}
       />
     ),
+  },
+  {
+    group: "game",
+    section: "advanced",
+    label: "高级设置",
+    render: (active) => <SettingsAdvancedPage active={active} />,
   },
   {
     group: "game",
@@ -83,9 +99,21 @@ const navItems: Array<{
   },
   {
     group: "application",
+    section: "profiles",
+    label: "账号管理",
+    render: () => <SettingsProfilesPage />,
+  },
+  {
+    group: "application",
     section: "debug",
-    label: "调试",
+    label: "应用调试",
     render: (active) => <SettingsDebugPage active={active} />,
+  },
+  {
+    group: "application",
+    section: "mcp",
+    label: "MCP 服务",
+    render: () => <SettingsMcpPage />,
   },
   {
     group: "application",
@@ -94,6 +122,12 @@ const navItems: Array<{
     render: (_active, props) => (
       <SettingsResourcesPage onExitBlockedChange={props.onResourcesExitBlockedChange} />
     ),
+  },
+  {
+    group: "application",
+    section: "storage",
+    label: "存储管理",
+    render: () => <SettingsStoragePage />,
   },
   {
     group: "application",
@@ -112,8 +146,10 @@ export function SettingsPage({
   section,
   onOpenChange,
   onSectionChange,
+  onNavigationLockChange,
   onProjectsImported,
   onBattleStartPanelChange,
+  onSkillEditorLayoutChange,
   mysticCodeGender,
   onMysticCodeGenderChange,
   colorTheme,
@@ -122,6 +158,10 @@ export function SettingsPage({
   onColorThemeChange,
 }: SettingsPageProps) {
   const [resourcesExitBlocked, setResourcesExitBlocked] = useState(false);
+  const handleResourcesExitBlockedChange = useCallback((blocked: boolean) => {
+    setResourcesExitBlocked(blocked);
+    onNavigationLockChange?.(blocked);
+  }, [onNavigationLockChange]);
   const pageRef = useRef<HTMLElement>(null);
   const items = visibleNavItems();
   const activeItem = items.find((item) => item.section === section) ?? items[0];
@@ -193,14 +233,11 @@ export function SettingsPage({
         <div className="settings-page-scroll" key={activeSection} tabIndex={0}
           role="region" aria-label={`${activeItem.label}内容`}>
           <Box className="settings-page-body">
-            <SectionHeading className="settings-page-section-title" english={
-              { basic: "GENERAL", recognition: "RECOGNITION", dataManagement: "PARTY", debug: "DEBUG", resources: "RESOURCES", selfCheck: "SELF CHECK" }[activeSection]
-            } stacked rail>{activeItem.label}</SectionHeading>
             {activeItem.render(open, {
-              onProjectsImported, onBattleStartPanelChange, mysticCodeGender,
+              onProjectsImported, onBattleStartPanelChange, onSkillEditorLayoutChange, mysticCodeGender,
               colorTheme, onColorThemeChange,
               colorThemeError, onColorThemeReload,
-              onMysticCodeGenderChange, onResourcesExitBlockedChange: setResourcesExitBlocked,
+              onMysticCodeGenderChange, onResourcesExitBlockedChange: handleResourcesExitBlockedChange,
             })}
           </Box>
         </div>

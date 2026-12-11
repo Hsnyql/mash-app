@@ -15,11 +15,18 @@ pub(crate) fn app_data_dir(app: &tauri::AppHandle) -> PathBuf {
     dir
 }
 
-pub(crate) fn dir_has_data(path: &Path) -> bool {
+pub(crate) fn profile_data_dir(app: &crate::ProfileApp) -> PathBuf {
+    app.data_root().to_path_buf()
+}
+
+fn dir_has_data(path: &Path, ignored_entries: &[&str]) -> bool {
     let Ok(entries) = fs::read_dir(path) else {
         return false;
     };
     for entry in entries.flatten() {
+        if ignored_entries.iter().any(|name| entry.file_name() == *name) {
+            continue;
+        }
         let entry_path = entry.path();
         let Ok(metadata) = fs::symlink_metadata(&entry_path) else {
             continue;
@@ -27,7 +34,7 @@ pub(crate) fn dir_has_data(path: &Path) -> bool {
         if metadata.is_file() || metadata.file_type().is_symlink() {
             return true;
         }
-        if metadata.is_dir() && dir_has_data(&entry_path) {
+        if metadata.is_dir() && dir_has_data(&entry_path, &[]) {
             return true;
         }
     }
@@ -75,13 +82,13 @@ pub(crate) fn migrate_legacy_app_data_dir(
     candidates: &[PathBuf],
 ) -> Result<Option<PathBuf>, String> {
     fs::create_dir_all(current).map_err(|e| format!("create app data dir failed: {e}"))?;
-    if dir_has_data(current) {
+    if dir_has_data(current, &[crate::profiles::STARTUP_LOCK_FILE, crate::profiles::instance::APPLICATION_INSTANCE_DIR]) {
         return Ok(None);
     }
 
     let Some(source) = candidates
         .iter()
-        .find(|path| path.is_dir() && dir_has_data(path))
+        .find(|path| path.is_dir() && dir_has_data(path, &[]))
     else {
         return Ok(None);
     };
@@ -107,11 +114,8 @@ pub(crate) struct StartupMigrationStatus {
     pub(crate) to: String,
 }
 
-pub(crate) fn migrate_legacy_app_data(
-    app: &tauri::AppHandle,
-) -> Result<StartupMigrationStatus, String> {
-    let current = app_data_dir(app);
-    let source = migrate_legacy_app_data_dir(&current, &legacy_app_data_candidates(&current))?;
+pub(crate) fn migrate_legacy_app_data(current: &Path) -> Result<StartupMigrationStatus, String> {
+    let source = migrate_legacy_app_data_dir(current, &legacy_app_data_candidates(current))?;
     if let Some(source) = &source {
         eprintln!(
             "[app-data-migration] migrated legacy app data from {} to {}",
@@ -126,26 +130,24 @@ pub(crate) fn migrate_legacy_app_data(
     })
 }
 
-pub(crate) fn app_assets_dir(app: &tauri::AppHandle) -> PathBuf {
-    let dir = app_data_dir(app).join("assets");
-    fs::create_dir_all(&dir).ok();
-    dir
+pub(crate) fn app_assets_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    crate::storage_management::checked_assets_path(&app_data_dir(app))
 }
 
-pub(crate) fn projects_file_path(app: &tauri::AppHandle) -> PathBuf {
-    app_data_dir(app).join("projects.json")
+pub(crate) fn projects_file_path(app: &crate::ProfileApp) -> PathBuf {
+    profile_data_dir(app).join("projects.json")
 }
 
-pub(crate) fn project_catalog_path(app: &tauri::AppHandle) -> PathBuf {
-    app_data_dir(app).join("project_catalog.json")
+pub(crate) fn project_catalog_path(app: &crate::ProfileApp) -> PathBuf {
+    profile_data_dir(app).join("project_catalog.json")
 }
 
-pub(crate) fn app_ui_settings_path(app: &tauri::AppHandle) -> PathBuf {
-    app_data_dir(app).join("app_ui_settings.json")
+pub(crate) fn app_ui_settings_path(app: &crate::ProfileApp) -> PathBuf {
+    profile_data_dir(app).join("app_ui_settings.json")
 }
 
-pub(crate) fn battle_statistics_path(app: &tauri::AppHandle) -> PathBuf {
-    app_data_dir(app).join("battle_statistics.sqlite3")
+pub(crate) fn battle_statistics_path(app: &crate::ProfileApp) -> PathBuf {
+    profile_data_dir(app).join("battle_statistics.sqlite3")
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
@@ -159,8 +161,12 @@ pub(crate) struct AppUiSettings {
     pub(crate) color_theme: AppColorTheme,
     #[serde(default)]
     pub(crate) battle_start_panel: BattleStartPanel,
+    #[serde(default)]
+    pub(crate) skill_editor_layout: SkillEditorLayout,
+    #[serde(default)]
+    pub(crate) servant_picker: ServantPickerSettings,
     /// Global portrait selections keyed by `variantKey`. When present, the
-    /// chosen portrait id overrides the default "highest ascension" pick for
+    /// chosen portrait id overrides the default first portrait for
     /// every team that includes that variant.
     #[serde(default)]
     pub(crate) servant_portrait_selections: std::collections::HashMap<String, u32>,
@@ -196,17 +202,78 @@ pub(crate) enum BattleStartPanel {
     None,
 }
 
-pub(crate) fn project_battle_scenes_path(app: &tauri::AppHandle, project_id: &str) -> PathBuf {
-    let dir = app_data_dir(app).join("projects").join(project_id);
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum SkillEditorLayout {
+    #[default]
+    Guided,
+    Simple,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ServantPickerSettings {
+    #[serde(default)]
+    pub(crate) layout: ServantPickerLayout,
+    #[serde(default)]
+    pub(crate) grid_size: ServantPickerGridSize,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ServantPickerLayout {
+    #[default]
+    List,
+    Grid,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ServantPickerGridSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+#[derive(serde::Deserialize, Clone, Copy, Debug)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ServantPickerAction {
+    ToggleLayout,
+    CycleGridSize,
+}
+
+impl ServantPickerSettings {
+    pub(crate) fn apply(&mut self, action: ServantPickerAction) {
+        match action {
+            ServantPickerAction::ToggleLayout => {
+                self.layout = match self.layout {
+                    ServantPickerLayout::List => ServantPickerLayout::Grid,
+                    ServantPickerLayout::Grid => ServantPickerLayout::List,
+                };
+            }
+            ServantPickerAction::CycleGridSize => {
+                self.grid_size = match self.grid_size {
+                    ServantPickerGridSize::Small => ServantPickerGridSize::Medium,
+                    ServantPickerGridSize::Medium => ServantPickerGridSize::Large,
+                    ServantPickerGridSize::Large => ServantPickerGridSize::Small,
+                };
+            }
+        }
+    }
+}
+
+pub(crate) fn project_battle_scenes_path(app: &crate::ProfileApp, project_id: &str) -> PathBuf {
+    let dir = profile_data_dir(app).join("projects").join(project_id);
     fs::create_dir_all(&dir).ok();
     dir.join("battle_scenes.json")
 }
 
 pub(crate) fn project_advanced_battle_scenes_path(
-    app: &tauri::AppHandle,
+    app: &crate::ProfileApp,
     project_id: &str,
 ) -> PathBuf {
-    let dir = app_data_dir(app).join("projects").join(project_id);
+    let dir = profile_data_dir(app).join("projects").join(project_id);
     fs::create_dir_all(&dir).ok();
     dir.join("advanced_battle_scenes.json")
 }
@@ -224,14 +291,4 @@ pub(crate) fn project_advanced_battle_scenes_path_in_root(
     root.join("projects")
         .join(project_id)
         .join("advanced_battle_scenes.json")
-}
-
-/// Legacy filename used before the per-scene rename. Kept around so
-/// `load_battle_scenes` can migrate any pre-existing project data on
-/// first launch after the rename.
-pub(crate) fn legacy_project_turns_path(app: &tauri::AppHandle, project_id: &str) -> PathBuf {
-    app_data_dir(app)
-        .join("projects")
-        .join(project_id)
-        .join("turns.json")
 }

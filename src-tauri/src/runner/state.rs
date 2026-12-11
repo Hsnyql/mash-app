@@ -14,6 +14,9 @@ pub(crate) struct BattleState {
     /// Counters below are context carried by this state machine; transient
     /// "where are we in the flow?" facts live in `flow` instead of booleans.
     pub(crate) flow: BattleFlowState,
+    /// Submission/last skip time while waiting for attack animations. Cleared
+    /// as soon as Battle becomes actionable or another page is recognized.
+    attack_animation_skip_at: Option<Instant>,
     /// Which battle-scene config index we're executing (0-based into the
     /// `scenes` vec). One config block = one battle scene as labeled in
     /// the HUD's `BATTLE m/n`.
@@ -28,6 +31,7 @@ pub(crate) struct BattleState {
     /// briefly covers the strip) so we don't double-trigger skill
     /// execution when the strip reappears.
     pub(crate) last_screen_scene: Option<u32>,
+    initial_hud_wait_started_at: Option<Instant>,
     /// `current_scene_index` value we last executed skills for. We
     /// re-run the configured skills exactly once per index value, so
     /// transient failed reads (`scene_m == None`) never cause duplicate
@@ -65,9 +69,11 @@ impl BattleState {
     pub(crate) fn new() -> Self {
         Self {
             flow: BattleFlowState::PreBattle,
+            attack_animation_skip_at: None,
             current_scene_index: 0,
             current_turn_index: 0,
             last_screen_scene: None,
+            initial_hud_wait_started_at: None,
             executed_scene_index: None,
             executed_turn_key: None,
             scene_config_used: false,
@@ -87,10 +93,41 @@ impl BattleState {
         let transition = battle_flow_transition(self.flow, event);
         if transition.accepted {
             self.flow = transition.next;
+            if let BattleFlowEvent::AttackCardsSubmitted { at } = event {
+                self.attack_animation_skip_at = Some(at);
+            } else if !matches!(self.flow, BattleFlowState::AwaitingAttackResolution { .. }) {
+                self.attack_animation_skip_at = None;
+            }
         }
         transition
     }
 
+    pub(crate) fn attack_animation_skip_due(
+        &mut self,
+        screen: Screen,
+        actionable: bool,
+        at: Instant,
+    ) -> bool {
+        if actionable || !matches!(screen, Screen::Battle | Screen::Attack | Screen::Unknown) {
+            self.attack_animation_skip_at = None;
+            return false;
+        }
+        // A lingering card screen belongs to the existing stuck-selection
+        // recovery path. Do not tap it or disarm before animations start.
+        if screen == Screen::Attack {
+            return false;
+        }
+        let Some(last_at) = self.attack_animation_skip_at else {
+            return false;
+        };
+        if at.saturating_duration_since(last_at) < Duration::from_secs(1) {
+            return false;
+        }
+        self.attack_animation_skip_at = Some(at);
+        true
+    }
+
+    #[cfg(test)]
     pub(crate) fn observe_battle_load(
         &mut self,
         screen: Screen,
@@ -104,6 +141,14 @@ impl BattleState {
         })
         .battle_load_gate
         .unwrap_or(BattleLoadGate::NotWaiting)
+    }
+
+    pub(crate) fn resume_after_team_verification(&mut self, at: Instant) {
+        if let BattleFlowState::AwaitingBattleLoad { ref mut wait, .. } = self.flow {
+            wait.last_tap_at = at;
+            wait.polls = 0;
+            wait.team_confirm_polls = 0;
+        }
     }
 
     pub(crate) fn awaiting_attack_resolution(&self) -> bool {
@@ -133,6 +178,21 @@ impl BattleState {
             BattleFlowState::AwaitingPostAttackHud { started_at } => Some(started_at),
             _ => None,
         }
+    }
+
+    pub(crate) fn initial_hud_read_gate(
+        &mut self,
+        requires_scene: bool,
+        screen_scene: Option<(u32, u32)>,
+        now: Instant,
+    ) -> HudReadGate {
+        if !requires_scene || self.last_screen_scene.is_some() || screen_scene.is_some() {
+            self.initial_hud_wait_started_at = None;
+            return HudReadGate::Ready;
+        }
+
+        let started_at = *self.initial_hud_wait_started_at.get_or_insert(now);
+        hud_read_wait_gate(started_at, now, BATTLE_HUD_READ_TIMEOUT)
     }
 }
 
@@ -447,7 +507,7 @@ pub(crate) fn tick_scene_state(
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum PostAttackHudReadGate {
+pub(crate) enum HudReadGate {
     Ready,
     Waiting { started_at: Instant },
     TimedOut,
@@ -482,15 +542,18 @@ pub(crate) fn post_attack_hud_read_gate(
     wait_started: Option<Instant>,
     now: Instant,
     timeout: Duration,
-) -> PostAttackHudReadGate {
+) -> HudReadGate {
     if advanced_mode || !attack_returned_after_submit || screen_scene.is_some() {
-        return PostAttackHudReadGate::Ready;
+        return HudReadGate::Ready;
     }
 
-    let started_at = wait_started.unwrap_or(now);
+    hud_read_wait_gate(wait_started.unwrap_or(now), now, timeout)
+}
+
+fn hud_read_wait_gate(started_at: Instant, now: Instant, timeout: Duration) -> HudReadGate {
     if now.duration_since(started_at) >= timeout {
-        PostAttackHudReadGate::TimedOut
+        HudReadGate::TimedOut
     } else {
-        PostAttackHudReadGate::Waiting { started_at }
+        HudReadGate::Waiting { started_at }
     }
 }

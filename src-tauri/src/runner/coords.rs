@@ -83,7 +83,8 @@ pub(crate) const BATTLE_ACTION_MENU_ELEMENT: &str = "battle_action_menu";
 pub(crate) const SKILL_TARGET_CLOSE_BUTTON_ELEMENT: &str = "skill_target_close_button";
 pub(crate) const COMMAND_SPELL_CLOSE_BUTTON_ELEMENT: &str = "command_spell_close_button";
 pub(crate) const ORDER_CHANGE_CLOSE_BUTTON_ELEMENT: &str = "order_change_close_button";
-pub(crate) const SUPPORT_SCROLL_START_ELEMENT: &str = "support_scroll_start";
+pub(crate) const SUPPORT_SCROLL_THUMB_START_ELEMENT: &str = "support_scroll_thumb_start";
+pub(crate) const SUPPORT_SCROLL_THUMB_END_ELEMENT: &str = "support_scroll_thumb_end";
 pub(crate) const SUPPORT_SCROLL_END_ELEMENT: &str = "support_scroll_end";
 /// Party servant auto-placement is reserved for a later implementation.
 /// Keep the config shape intact, but do not enter ServantSelect from
@@ -222,21 +223,10 @@ pub(crate) const AP_RECOVERY_ITEMS_REGION: NormRect = NormRect {
     w: 0.095,
     h: 0.659,
 };
-pub(crate) const AP_RECOVERY_SCROLL_FROM: Point = Point::new(0.780, 0.166);
-pub(crate) const AP_RECOVERY_SCROLL_TO: Point = Point::new(0.780, 0.426);
-pub(crate) const AP_RECOVERY_CONFIRM_UPPER_REGION: NormRect = NormRect {
-    x: 0.676,
-    y: 0.736,
-    w: 0.079,
-    h: 0.092,
-};
-pub(crate) const AP_RECOVERY_CONFIRM_LOWER_REGION: NormRect = NormRect {
-    x: 0.675,
-    y: 0.763,
-    w: 0.079,
-    h: 0.092,
-};
-pub(crate) const AP_RECOVERY_CONFIRM_TEMPLATE: &str = "shared/button_dialog";
+pub(crate) const AP_RECOVERY_SCROLLBAR_BOTTOM: Point = Point::new(1520.0 / 1920.0, 820.0 / 1080.0);
+// Center of the right-hand confirmation button, grouped by dialog height.
+pub(crate) const AP_RECOVERY_CONFIRM_UPPER: Point = Point::new(0.66, 0.78);
+pub(crate) const AP_RECOVERY_CONFIRM_LOWER: Point = Point::new(0.66, 0.81);
 pub(crate) const AP_RECOVERY_LIST_LABEL_TEMPLATE: &str = "items/label_item";
 pub(crate) const AP_RECOVERY_LIST_LABEL_NEW_TEMPLATE: &str = "items/label_item_new";
 pub(crate) const AP_RECOVERY_LIST_LABEL_NEW_REFERENCE_WIDTH: f64 = 1920.0;

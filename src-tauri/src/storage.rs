@@ -9,6 +9,18 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 
+pub(crate) fn open_lock_file(path: &Path) -> io::Result<fs::File> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+
 pub(crate) fn read_json_or_default<T>(path: &Path, label: &str) -> Result<T, String>
 where
     T: DeserializeOwned + Default,
@@ -25,6 +37,38 @@ pub(crate) fn write_json_atomic<T>(path: &Path, value: &T, label: &str) -> Resul
 where
     T: Serialize + ?Sized,
 {
+    let json =
+        serde_json::to_vec_pretty(value).map_err(|error| format!("序列化{label}失败：{error}"))?;
+    write_bytes_atomic(path, &json, label)
+}
+
+pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8], label: &str) -> Result<(), String> {
+    stage_bytes(path, bytes, label)?
+        .persist(path)
+        .map_err(|error| format!("替换{label}失败（{}）：{}", path.display(), error.error))?;
+    Ok(())
+}
+
+/// Publish initial state without replacing a concurrent writer's file.
+pub(crate) fn create_json_atomic(
+    path: &Path,
+    value: &impl Serialize,
+    label: &str,
+) -> Result<bool, String> {
+    let json =
+        serde_json::to_vec_pretty(value).map_err(|error| format!("序列化{label}失败：{error}"))?;
+    match stage_bytes(path, &json, label)?.persist_noclobber(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(format!(
+            "保存{label}失败（{}）：{}",
+            path.display(),
+            error.error
+        )),
+    }
+}
+
+fn stage_bytes(path: &Path, bytes: &[u8], label: &str) -> Result<tempfile::NamedTempFile, String> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -34,21 +78,16 @@ where
             .map_err(|error| format!("创建{label}目录失败（{}）：{error}", parent.display()))?;
     }
 
-    let json =
-        serde_json::to_vec_pretty(value).map_err(|error| format!("序列化{label}失败：{error}"))?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)
         .map_err(|error| format!("创建{label}临时文件失败（{}）：{error}", parent.display()))?;
     temporary
-        .write_all(&json)
+        .write_all(bytes)
         .map_err(|error| format!("写入{label}临时文件失败：{error}"))?;
     temporary
         .as_file()
         .sync_all()
         .map_err(|error| format!("同步{label}临时文件失败：{error}"))?;
-    temporary
-        .persist(path)
-        .map_err(|error| format!("替换{label}失败（{}）：{}", path.display(), error.error))?;
-    Ok(())
+    Ok(temporary)
 }
 
 #[cfg(test)]

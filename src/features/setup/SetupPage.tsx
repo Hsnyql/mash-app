@@ -10,6 +10,7 @@ interface SetupPageProps {
   mode?: "setup" | "manage";
   onBack?: () => void;
   onReady?: () => void;
+  onExitBlockedChange?: (blocked: boolean) => void;
 }
 
 interface ResourceManagementPanelProps {
@@ -78,33 +79,10 @@ export function ResourceManagementPanel({
     onExitBlockedChange?.(exitBlocked);
   }, [exitBlocked, onExitBlockedChange]);
 
-  return (
-    <Flex direction="column" gap="4" className={embedded ? "resource-panel-embedded" : undefined}>
-      {!embedded && (
-        <Flex align="start" justify="between" gap="3">
-          <Box>
-            <Text size="6" weight="bold">
-              资源管理
-            </Text>
-          </Box>
-          {mode === "manage" && onBack && (
-            <Flex align="center" gap="2">
-              <Button
-                type="button"
-                variant="soft"
-                color="gray"
-                onClick={handleCancel}
-                disabled={exitBlocked}
-              >
-                取消
-              </Button>
-              <Button type="button" onClick={handleDone} disabled={exitBlocked}>
-                完成
-              </Button>
-            </Flex>
-          )}
-        </Flex>
-      )}
+  useEffect(() => () => onExitBlockedChange?.(false), [onExitBlockedChange]);
+
+  const statusFeedback = (
+    <>
       {checking && (
         <Flex align="center" gap="2">
           <Spinner size="1" />
@@ -119,7 +97,57 @@ export function ResourceManagementPanel({
           检查失败：{error}
         </Text>
       )}
+    </>
+  );
 
+  if (embedded) {
+    return (
+      <Flex direction="column" className="settings-section-panel settings-basic settings-resources">
+        <Flex direction="column" className="recognition-setting-block">
+          <RuntimeBundleButton
+            layout="settings"
+            status={runtimeStatus}
+            onInstalled={refresh}
+            onBusyChange={setRuntimeBusy}
+          />
+          <AssetBundleButton
+            layout="settings"
+            status={assetStatus}
+            onImported={refresh}
+            onBusyChange={setAssetsBusy}
+          />
+          {statusFeedback}
+        </Flex>
+      </Flex>
+    );
+  }
+
+  return (
+    <Flex direction="column" gap="4">
+      <Flex align="start" justify="between" gap="3">
+        <Box>
+          <Text size="6" weight="bold">
+            资源管理
+          </Text>
+        </Box>
+        {mode === "manage" && onBack && (
+          <Flex align="center" gap="2">
+            <Button
+              type="button"
+              variant="soft"
+              color="gray"
+              onClick={handleCancel}
+              disabled={exitBlocked}
+            >
+              取消
+            </Button>
+            <Button type="button" onClick={handleDone} disabled={exitBlocked}>
+              完成
+            </Button>
+          </Flex>
+        )}
+      </Flex>
+      {statusFeedback}
       <Box className={`setup-requirement ${runtimeReady ? "ready" : "missing"}`}>
         <Text size="3" weight="bold">
           CV 运行时
@@ -157,11 +185,11 @@ export function ResourceManagementPanel({
   );
 }
 
-export function SetupPage({ mode = "setup", onBack, onReady }: SetupPageProps) {
+export function SetupPage({ mode = "setup", onBack, onReady, onExitBlockedChange }: SetupPageProps) {
   return (
     <Flex direction="column" className="setup-page">
       <Box className="setup-panel">
-        <ResourceManagementPanel mode={mode} onBack={onBack} onReady={onReady} />
+        <ResourceManagementPanel mode={mode} onBack={onBack} onReady={onReady} onExitBlockedChange={onExitBlockedChange} />
       </Box>
     </Flex>
   );

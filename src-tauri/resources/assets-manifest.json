@@ -1,4 +1,60 @@
 {
-  "assetsVersion": 14,
-  "latestUrl": "https://mash.xiaotongx.com/mash/assets/latest.json"
+  "assetsVersion": 24,
+  "latestUrl": "https://mash.xiaotongx.com/mash/assets/latest.json",
+  "manualImport": {
+    "bases": [
+      {
+        "version": 18,
+        "sha256": "32a3311e90927314168e1d568537aba51a2e205233301985ab1e0f37fa86befc"
+      },
+      {
+        "version": 19,
+        "sha256": "325ef5687cc75b4347e061487834930fc1e97916eb2549bcce641119f343d5a7"
+      }
+    ],
+    "patches": [
+      {
+        "from": 18,
+        "to": 19,
+        "file": "patches/v18-to-v19.zip",
+        "sha256": "0714987c2a15b48e7e2bf14cc73c6d51f0195fdfd7f2585898f7649c7c4aad58",
+        "size": 2154385
+      },
+      {
+        "from": 19,
+        "to": 20,
+        "file": "patches/v19-to-v20.zip",
+        "sha256": "09f73fceaebb87bd1f43216814b9d3b907cae4e2eec38b96ca5e3a11be84fb5b",
+        "size": 1324407
+      },
+      {
+        "from": 20,
+        "to": 21,
+        "file": "patches/v20-to-v21.zip",
+        "sha256": "f13699447f1150c08b2e780edf3804332610fce7f00e301cf8ce51bff50decb4",
+        "size": 5206559
+      },
+      {
+        "from": 21,
+        "to": 22,
+        "file": "patches/v21-to-v22.zip",
+        "sha256": "ac95f9282a0b9bd70a322ec6ce401da1a9b49d74d32e71e92bd1c1db2542d4b7",
+        "size": 549582
+      },
+      {
+        "from": 22,
+        "to": 23,
+        "file": "patches/v22-to-v23.zip",
+        "sha256": "df65cd3fadaa475bbba42d7ee22db6030da5170bb157d7d41a063b2da37285a3",
+        "size": 11939769
+      },
+      {
+        "from": 23,
+        "to": 24,
+        "file": "patches/v23-to-v24.zip",
+        "sha256": "7dc6421635f08e5d849f73cf485a03d201a1bb238dc954d5cc90d9216603eb44",
+        "size": 14171517
+      }
+    ]
+  }
 }

@@ -135,6 +135,7 @@ fn command_card_with_state(
         crit_chance: crit,
         support_icon_score: None,
         support_icon_region: None,
+        command_code: None,
     }
 }
 
@@ -308,6 +309,15 @@ fn bond_result_stop_action_continues_when_max_level_read_fails() {
         bond_result_stop_action(true, None, false, true),
         BondResultStopAction::Continue
     );
+}
+
+#[test]
+fn command_card_presentation_wait_is_skipped_for_card_np_detection() {
+    use crate::commands::settings::NoblePhantasmDetectionMode::{Card, Gauge, GaugeBeforeAttack};
+
+    assert!(!should_wait_for_command_card_presentation(Card));
+    assert!(should_wait_for_command_card_presentation(Gauge));
+    assert!(should_wait_for_command_card_presentation(GaugeBeforeAttack));
 }
 
 #[test]
@@ -859,7 +869,7 @@ fn frontline_member(
     Some(PartyMemberRuntime {
         member_id: Some(member_id.into()),
         slot_index,
-        servant_id,
+        servant_id: Some(servant_id),
         is_support,
     })
 }
@@ -897,6 +907,30 @@ fn support_search_worker_releases_only_after_a_confirmed_screen_exit() {
         Screen::Battle,
         Screen::TeamConfirm
     ));
+}
+
+#[test]
+fn support_selection_waits_two_seconds_on_entry_and_each_reentry() {
+    use super::engine::support_select_entry_wait;
+
+    for previous in [Screen::Unknown, Screen::RankUpQuest, Screen::TeamConfirm] {
+        assert_eq!(
+            support_select_entry_wait(previous, Screen::SupportSelect),
+            Some(Duration::from_secs(2))
+        );
+    }
+    assert_eq!(
+        support_select_entry_wait(Screen::SupportSelect, Screen::SupportSelect),
+        None
+    );
+    assert_eq!(
+        support_select_entry_wait(Screen::SupportSelect, Screen::Unknown),
+        None
+    );
+    assert_eq!(
+        support_select_entry_wait(Screen::RankUpQuest, Screen::TeamConfirm),
+        None
+    );
 }
 
 #[test]
@@ -1552,6 +1586,109 @@ fn battle_flow_runs_full_attack_cycle_through_explicit_states() {
     assert!(resolved.accepted);
     assert_eq!(battle.flow, BattleFlowState::BattleReady);
     assert!(!battle.awaiting_attack_resolution());
+}
+
+#[test]
+fn attack_animation_skip_requires_a_successful_submission_and_one_second_between_taps() {
+    let mut battle = BattleState::new();
+    let at = Instant::now();
+    assert!(!battle.attack_animation_skip_due(Screen::Unknown, false, at));
+    assert!(
+        !battle
+            .transition(BattleFlowEvent::AttackCardsSubmitted { at })
+            .accepted
+    );
+    assert!(!battle.attack_animation_skip_due(Screen::Battle, false, at + Duration::from_secs(2)));
+
+    battle.transition(BattleFlowEvent::AttackScreenDetected);
+    battle.transition(BattleFlowEvent::AttackCardsSubmitted { at });
+    for (millis, screen, due) in [
+        (999, Screen::Battle, false),
+        (1000, Screen::Battle, true),
+        (1500, Screen::Unknown, false),
+        (2000, Screen::Unknown, true),
+        (5000, Screen::Battle, true),
+        (5000, Screen::Battle, false),
+        (5999, Screen::Unknown, false),
+        (6000, Screen::Unknown, true),
+    ] {
+        assert_eq!(
+            battle.attack_animation_skip_due(screen, false, at + Duration::from_millis(millis)),
+            due,
+            "at {millis} ms on {screen:?}"
+        );
+    }
+}
+
+#[test]
+fn attack_animation_skip_stops_when_actionable_even_before_hud_is_readable() {
+    let at = Instant::now();
+    let mut battle = BattleState::new();
+    battle.transition(BattleFlowEvent::AttackScreenDetected);
+    battle.transition(BattleFlowEvent::AttackCardsSubmitted { at });
+    assert!(!battle.attack_animation_skip_due(Screen::Battle, true, at + Duration::from_secs(1)));
+    // Turn progression still waits for the HUD; skips must already be disabled.
+    assert!(battle.awaiting_attack_resolution());
+    assert!(!battle.attack_animation_skip_due(Screen::Unknown, false, at + Duration::from_secs(2)));
+    battle.transition(BattleFlowEvent::PostAttackHudWaitStarted { at });
+    assert!(!battle.attack_animation_skip_due(Screen::Battle, false, at + Duration::from_secs(3)));
+}
+
+#[test]
+fn attack_animation_skip_stays_disabled_after_another_page_until_next_submission() {
+    let at = Instant::now();
+    for screen in [
+        Screen::BattleResultBond,
+        Screen::BattleResultExp,
+        Screen::BattleResultLoot,
+        Screen::BattleResultFriendRequest,
+        Screen::BattleResultContinue,
+        Screen::SupportSelect,
+        Screen::TeamConfirm,
+        Screen::TeamChange,
+        Screen::ServantSelect,
+        Screen::RankUpQuest,
+        Screen::APRecovery,
+    ] {
+        let mut battle = BattleState::new();
+        battle.transition(BattleFlowEvent::AttackScreenDetected);
+        battle.transition(BattleFlowEvent::AttackCardsSubmitted { at });
+        assert!(!battle.attack_animation_skip_due(screen, false, at + Duration::from_secs(1)));
+        assert!(!battle.attack_animation_skip_due(
+            Screen::Unknown,
+            false,
+            at + Duration::from_secs(2)
+        ));
+        assert!(!battle.attack_animation_skip_due(
+            Screen::Battle,
+            false,
+            at + Duration::from_secs(3)
+        ));
+
+        battle.transition(BattleFlowEvent::PostAttackHudResolved);
+        battle.transition(BattleFlowEvent::AttackScreenDetected);
+        let next_at = at + Duration::from_secs(4);
+        battle.transition(BattleFlowEvent::AttackCardsSubmitted { at: next_at });
+        assert!(!battle.attack_animation_skip_due(Screen::Battle, false, next_at));
+        assert!(battle.attack_animation_skip_due(
+            Screen::Unknown,
+            false,
+            next_at + Duration::from_secs(1)
+        ));
+    }
+}
+
+#[test]
+fn attack_animation_skip_preserves_lingering_card_screen_recovery() {
+    let at = Instant::now();
+    let mut battle = BattleState::new();
+    battle.transition(BattleFlowEvent::AttackScreenDetected);
+    battle.transition(BattleFlowEvent::AttackCardsSubmitted { at });
+    assert!(!battle.attack_animation_skip_due(Screen::Attack, false, at + Duration::from_secs(1)));
+    assert_eq!(battle.attack_submission_started_at(), Some(at));
+    assert!(battle.attack_animation_skip_due(Screen::Battle, false, at + Duration::from_secs(2)));
+    battle.transition(BattleFlowEvent::BattleActionable);
+    assert!(!battle.attack_animation_skip_due(Screen::Unknown, false, at + Duration::from_secs(3)));
 }
 
 #[test]
@@ -3125,6 +3262,36 @@ fn normal_current_party_ids_apply_previous_scene_np_retreat_before_attack() {
 }
 
 #[test]
+fn normal_current_party_ids_replace_matsunaga_after_his_np() {
+    let scene = normal_scene(
+        "scene_1",
+        vec![
+            normal_turn(
+                vec![],
+                vec![AttackCard {
+                    id: "matsunaga_np".into(),
+                    card: Some("servant_2_np".into()),
+                    member_id: None,
+                    servant_id: None,
+                    is_support: false,
+                }],
+            ),
+            normal_turn(vec![], vec![]),
+        ],
+    );
+    let initial = [Some(284), Some(486), Some(315), Some(211), None, None];
+
+    assert_eq!(
+        normal_current_party_ids_from(initial, std::slice::from_ref(&scene), 0, 0, Some((0, 0))),
+        [Some(284), Some(486), Some(315)]
+    );
+    assert_eq!(
+        normal_current_party_ids_from(initial, &[scene], 0, 1, Some((0, 1))),
+        [Some(284), Some(211), Some(315)]
+    );
+}
+
+#[test]
 fn normal_current_party_ids_do_not_apply_current_scene_np_before_attack() {
     let scene = normal_scene(
         "scene_1",
@@ -3204,6 +3371,7 @@ fn normal_current_party_ids_apply_previous_scene_end_of_turn_skill_exit() {
                 servant_id: None,
                 servant_is_support: false,
                 skill: Some("skill_3".into()),
+                skill_form_id: None,
                 skill_selection: None,
                 target: None,
                 target_member_id: None,
@@ -3235,26 +3403,28 @@ fn grand_auto_order_change_targets_front_servant_with_most_cards() {
         command_card(3, Some(30), Some("a"), None),
         command_card(4, Some(10), Some("b"), None),
     ];
-    let action = grand_auto_order_change_action(
-        &cards,
-        &[Some(10), Some(20), Some(30)],
-        &[false, false, false],
-        &[grand_config_at(4, 99, "buster", "damage")],
-        GrandClass::Saber,
-    )
-    .unwrap();
+    for grand_class in [GrandClass::Saber, GrandClass::Caster] {
+        let action = grand_auto_order_change_action(
+            &cards,
+            &[Some(10), Some(20), Some(30)],
+            &[false, false, false],
+            &[grand_config_at(4, 99, "buster", "damage")],
+            grand_class,
+        )
+        .unwrap();
 
-    match action {
-        Action::Equipment {
-            skill,
-            order_change: Some(order_change),
-            ..
-        } => {
-            assert_eq!(skill.as_deref(), Some("skill_3"));
-            assert_eq!(order_change.front.as_deref(), Some("servant_1"));
-            assert_eq!(order_change.back.as_deref(), Some("servant_5"));
+        match action {
+            Action::Equipment {
+                skill,
+                order_change: Some(order_change),
+                ..
+            } => {
+                assert_eq!(skill.as_deref(), Some("skill_3"));
+                assert_eq!(order_change.front.as_deref(), Some("servant_1"));
+                assert_eq!(order_change.back.as_deref(), Some("servant_5"));
+            }
+            _ => panic!("expected auto Order Change action"),
         }
-        _ => panic!("expected auto Order Change action"),
     }
 }
 
@@ -3673,6 +3843,7 @@ fn startup_action_selected_slot_resolves_to_current_position_after_auto_order_ch
         servant_id: None,
         servant_is_support: false,
         skill: Some("skill_1".into()),
+        skill_form_id: None,
         skill_selection: None,
         target: None,
         target_member_id: None,
@@ -3686,6 +3857,7 @@ fn startup_action_selected_slot_resolves_to_current_position_after_auto_order_ch
         servant_id: None,
         servant_is_support: false,
         skill: Some("skill_1".into()),
+        skill_form_id: None,
         skill_selection: None,
         target: Some("servant_2".into()),
         target_member_id: None,
@@ -3699,6 +3871,7 @@ fn startup_action_selected_slot_resolves_to_current_position_after_auto_order_ch
         servant_id: None,
         servant_is_support: false,
         skill: Some("skill_1".into()),
+        skill_form_id: None,
         skill_selection: None,
         target: None,
         target_member_id: None,
@@ -3746,13 +3919,13 @@ fn startup_action_member_id_resolves_after_team_reorder() {
         Some(PartyMemberRuntime {
             member_id: Some("slot-a".into()),
             slot_index: 0,
-            servant_id: 10,
+            servant_id: Some(10),
             is_support: false,
         }),
         Some(PartyMemberRuntime {
             member_id: Some("slot-b".into()),
             slot_index: 1,
-            servant_id: 20,
+            servant_id: Some(20),
             is_support: false,
         }),
         None,
@@ -3764,13 +3937,13 @@ fn startup_action_member_id_resolves_after_team_reorder() {
         Some(PartyMemberRuntime {
             member_id: Some("slot-b".into()),
             slot_index: 1,
-            servant_id: 20,
+            servant_id: Some(20),
             is_support: false,
         }),
         Some(PartyMemberRuntime {
             member_id: Some("slot-a".into()),
             slot_index: 0,
-            servant_id: 10,
+            servant_id: Some(10),
             is_support: false,
         }),
         None,
@@ -3785,6 +3958,7 @@ fn startup_action_member_id_resolves_after_team_reorder() {
         servant_id: Some(20),
         servant_is_support: false,
         skill: Some("skill_1".into()),
+        skill_form_id: None,
         skill_selection: Some(crate::SkillSelection {
             selection_type: "SelectAddInfo".into(),
             index: 1,
@@ -3830,7 +4004,7 @@ fn runtime_member(
     PartyMemberRuntime {
         member_id: Some(member_id.into()),
         slot_index,
-        servant_id,
+        servant_id: Some(servant_id),
         is_support,
     }
 }
@@ -3876,6 +4050,7 @@ fn normal_battle_order_change_keeps_waver_actions_on_waver_member() {
         servant_id: Some(WAVER),
         servant_is_support: false,
         skill: Some("skill_1".into()),
+        skill_form_id: None,
         skill_selection: None,
         target: Some("servant_1".into()),
         target_member_id: Some("slot-typhon".into()),
@@ -3889,6 +4064,7 @@ fn normal_battle_order_change_keeps_waver_actions_on_waver_member() {
         servant_id: Some(WAVER),
         servant_is_support: false,
         skill: Some("skill_2".into()),
+        skill_form_id: None,
         skill_selection: None,
         target: None,
         target_member_id: None,
@@ -3902,6 +4078,7 @@ fn normal_battle_order_change_keeps_waver_actions_on_waver_member() {
         servant_id: Some(WAVER),
         servant_is_support: false,
         skill: Some("skill_3".into()),
+        skill_form_id: None,
         skill_selection: None,
         target: None,
         target_member_id: None,
@@ -3980,6 +4157,7 @@ fn member_action_does_not_fall_back_to_same_position_when_member_is_backline() {
         servant_id: Some(WAVER),
         servant_is_support: false,
         skill: Some("skill_1".into()),
+        skill_form_id: None,
         skill_selection: None,
         target: None,
         target_member_id: None,
@@ -4038,6 +4216,7 @@ fn auto_order_change_startup_flow_replays_control_after_swap() {
         servant_id: None,
         servant_is_support: false,
         skill: Some("skill_1".into()),
+        skill_form_id: None,
         skill_selection: None,
         target: None,
         target_member_id: None,
@@ -4053,6 +4232,7 @@ fn auto_order_change_startup_flow_replays_control_after_swap() {
         control_actions: vec![first_control, second_control],
         turns: vec![crate::AdvancedBattleTurn {
             id: "turn_1".into(),
+            grand_card_strategy: None,
             actions: vec![startup],
         }],
         startup_actions: Vec::new(),
@@ -4114,14 +4294,17 @@ fn advanced_startup_flow_interleaves_multi_turn_actions_and_later_controls() {
         turns: vec![
             crate::AdvancedBattleTurn {
                 id: "turn_1".into(),
+                grand_card_strategy: None,
                 actions: vec![turn_action("turn_1")],
             },
             crate::AdvancedBattleTurn {
                 id: "turn_2".into(),
+                grand_card_strategy: None,
                 actions: vec![turn_action("turn_2")],
             },
             crate::AdvancedBattleTurn {
                 id: "turn_3".into(),
+                grand_card_strategy: None,
                 actions: vec![turn_action("turn_3")],
             },
         ],
@@ -4168,10 +4351,12 @@ fn advanced_turn_actions_supports_legacy_and_multi_turn_scenes() {
     scene.turns = vec![
         crate::AdvancedBattleTurn {
             id: "turn_1".into(),
+            grand_card_strategy: None,
             actions: Vec::new(),
         },
         crate::AdvancedBattleTurn {
             id: "turn_2".into(),
+            grand_card_strategy: None,
             actions: vec![Action::EnemyTarget {
                 id: "second".into(),
                 target: Some("enemy_2".into()),
@@ -4224,6 +4409,7 @@ fn party_lineup_change_does_not_apply_end_of_turn_skill_by_default() {
         servant_id: None,
         servant_is_support: false,
         skill: Some("skill_2".into()),
+        skill_form_id: None,
         skill_selection: None,
         target: None,
         target_member_id: None,
@@ -4249,6 +4435,7 @@ fn party_lineup_change_applies_end_of_turn_servant_skill_withdraw_rule() {
         servant_id: None,
         servant_is_support: false,
         skill: Some("skill_2".into()),
+        skill_form_id: None,
         skill_selection: None,
         target: None,
         target_member_id: None,
@@ -4260,8 +4447,72 @@ fn party_lineup_change_applies_end_of_turn_servant_skill_withdraw_rule() {
 
     assert_eq!(
         ids,
-        [Some(11), Some(434), Some(384), Some(388), Some(22), None]
+        [Some(11), Some(434), Some(384), Some(22), Some(388), None]
     );
+}
+
+#[test]
+fn miss_crane_np_moves_to_reserve_tail_and_preserves_member_identity() {
+    let original = [
+        frontline_member("merlin", 0, 150, false),
+        frontline_member("crane-support", 1, 307, true),
+        frontline_member("waver", 2, 37, false),
+        frontline_member("crane-owned", 3, 307, false),
+        frontline_member("mash", 4, 1, false),
+        frontline_member("altria", 5, 2, false),
+    ];
+    let mut members = original.clone();
+    let mut counts = HashMap::new();
+    let card: AttackCard = serde_json::from_value(serde_json::json!({
+        "id": "crane-np", "card": "servant_2_np"
+    }))
+    .unwrap();
+    apply_attack_card_member_lineup_change(&mut members, &card, &mut counts);
+    assert_eq!(
+        members,
+        [
+            original[0].clone(),
+            original[3].clone(),
+            original[2].clone(),
+            original[4].clone(),
+            original[5].clone(),
+            original[1].clone(),
+        ]
+    );
+    assert_eq!(counts.get(original[1].as_ref().unwrap()), Some(&1));
+    assert!(!counts.contains_key(original[3].as_ref().unwrap()));
+}
+
+#[test]
+fn miss_crane_np_retreat_handles_partial_reserves_and_frontline_restrictions() {
+    for (initial, expected) in [
+        (
+            [Some(307), Some(150), Some(37), None, Some(1), Some(2)],
+            [Some(1), Some(150), Some(37), Some(2), Some(307), None],
+        ),
+        (
+            [Some(307), Some(150), Some(37), None, None, Some(1)],
+            [Some(1), Some(150), Some(37), Some(307), None, None],
+        ),
+        (
+            [Some(307), Some(150), Some(37), None, None, None],
+            [Some(307), Some(150), Some(37), None, None, None],
+        ),
+        (
+            [Some(307), None, None, Some(1), Some(2), None],
+            [Some(307), None, None, Some(1), Some(2), None],
+        ),
+    ] {
+        let mut members = std::array::from_fn(|i| {
+            initial[i].map(|id| runtime_member(&format!("slot-{i}"), i, id, false))
+        });
+        let card: AttackCard = serde_json::from_value(serde_json::json!({
+            "id": "crane-np", "card": "servant_1_np"
+        }))
+        .unwrap();
+        apply_attack_card_member_lineup_change(&mut members, &card, &mut HashMap::new());
+        assert_eq!(party_member_ids(&members), expected);
+    }
 }
 
 #[test]
@@ -4274,6 +4525,7 @@ fn party_lineup_change_removes_habetrot_at_end_of_turn_after_third_skill() {
         servant_id: None,
         servant_is_support: false,
         skill: Some("skill_3".into()),
+        skill_form_id: None,
         skill_selection: None,
         target: None,
         target_member_id: None,
@@ -4296,6 +4548,7 @@ fn party_lineup_change_removes_ultimate_elisabeth_at_end_of_turn_after_third_ski
         servant_id: None,
         servant_is_support: false,
         skill: Some("skill_3".into()),
+        skill_form_id: None,
         skill_selection: None,
         target: None,
         target_member_id: None,
@@ -4318,6 +4571,7 @@ fn action_frontline_available_rejects_source_out_of_frontline() {
         servant_id: None,
         servant_is_support: false,
         skill: Some("skill_1".into()),
+        skill_form_id: None,
         skill_selection: None,
         target: None,
         target_member_id: None,
@@ -4338,6 +4592,7 @@ fn action_frontline_available_rejects_missing_frontline_target() {
         servant_id: None,
         servant_is_support: false,
         skill: Some("skill_1".into()),
+        skill_form_id: None,
         skill_selection: None,
         target: Some("servant_2".into()),
         target_member_id: None,
@@ -4754,7 +5009,13 @@ fn extra_picks(
 
 #[test]
 fn extra_grand_dual_np_prefers_same_color_and_main_deputy_order() {
-    for grand_class in [GrandClass::Extra1Fire, GrandClass::Assassin] {
+    for grand_class in [
+        GrandClass::Extra1Fire,
+        GrandClass::Assassin,
+        GrandClass::Archer,
+        GrandClass::Rider,
+        GrandClass::Caster,
+    ] {
         let picks = extra_picks(
             grand_class,
             vec![
@@ -4774,8 +5035,62 @@ fn extra_grand_dual_np_prefers_same_color_and_main_deputy_order() {
 }
 
 #[test]
+fn shared_default_dual_np_prefers_exquisite_before_unrestricted_filler() {
+    for grand_class in [
+        GrandClass::Archer,
+        GrandClass::Rider,
+        GrandClass::Caster,
+        GrandClass::Assassin,
+        GrandClass::Extra1Fire,
+        GrandClass::Extra1Earth,
+        GrandClass::Extra2Wind,
+        GrandClass::Extra2Water,
+    ] {
+        let picks = extra_picks(
+            grand_class,
+            vec![
+                command_card(0, Some(30), Some("b"), None),
+                command_card(1, Some(20), Some("q"), None),
+                command_card(2, Some(30), Some("b"), None),
+            ],
+            vec![np_slot(0, true), np_slot(1, true), np_slot(2, false)],
+            vec![
+                grand_config(10, "arts", "damage"),
+                grand_config_at(1, 20, "buster", "damage"),
+            ],
+        );
+
+        assert_eq!(pick_labels(&picks), vec!["NP0", "NP1", "C1"]);
+    }
+}
+
+#[test]
+fn shared_default_dual_np_fallback_precedes_main_brave_chain() {
+    let picks = extra_picks(
+        GrandClass::Caster,
+        vec![
+            command_card(0, Some(10), Some("a"), None),
+            command_card(1, Some(10), Some("a"), None),
+            command_card(2, Some(30), Some("a"), None),
+        ],
+        vec![np_slot(0, true), np_slot(1, true), np_slot(2, false)],
+        vec![
+            grand_config(10, "arts", "damage"),
+            grand_config_at(1, 20, "buster", "damage"),
+        ],
+    );
+
+    assert_eq!(pick_labels(&picks), vec!["NP0", "NP1", "C0"]);
+}
+
+#[test]
 fn extra_grand_main_np_prefers_same_color_brave_chain_before_fallback() {
-    for grand_class in [GrandClass::Extra2Wind, GrandClass::Assassin] {
+    for grand_class in [
+        GrandClass::Extra2Wind,
+        GrandClass::Assassin,
+        GrandClass::Archer,
+        GrandClass::Caster,
+    ] {
         let picks = extra_picks(
             grand_class,
             vec![
@@ -4796,8 +5111,199 @@ fn extra_grand_main_np_prefers_same_color_brave_chain_before_fallback() {
 }
 
 #[test]
-fn extra_earth_without_optional_single_skips_single_related_rules() {
-    for grand_class in [GrandClass::Extra1Earth, GrandClass::Assassin] {
+fn shared_default_main_brave_prefers_exquisite_before_unrestricted_cards() {
+    let picks = extra_picks(
+        GrandClass::Caster,
+        vec![
+            command_card(0, Some(10), Some("b"), None),
+            command_card(1, Some(10), Some("q"), None),
+            command_card(2, Some(30), Some("a"), None),
+            command_card(3, Some(30), Some("a"), None),
+            command_card(4, Some(30), Some("b"), None),
+        ],
+        vec![np_slot(0, true), np_slot(1, false), np_slot(2, false)],
+        vec![grand_config(10, "arts", "damage")],
+    );
+
+    assert_eq!(pick_labels(&picks), vec!["NP0", "C0", "C1"]);
+
+    let unrestricted = extra_picks(
+        GrandClass::Caster,
+        vec![
+            command_card(0, Some(10), Some("b"), None),
+            command_card(1, Some(10), Some("b"), None),
+            command_card(2, Some(30), Some("a"), None),
+            command_card(3, Some(30), Some("a"), None),
+            command_card(4, Some(30), Some("q"), None),
+        ],
+        vec![np_slot(0, true), np_slot(1, false), np_slot(2, false)],
+        vec![grand_config(10, "arts", "damage")],
+    );
+
+    assert_eq!(pick_labels(&unrestricted), vec!["NP0", "C0", "C1"]);
+}
+
+#[test]
+fn shared_default_main_np_uses_same_then_exquisite_then_unrestricted_cards() {
+    let same_color = extra_picks(
+        GrandClass::Caster,
+        vec![
+            command_card(0, Some(10), Some("a"), None),
+            command_card(1, Some(30), Some("a"), None),
+            command_card(2, Some(30), Some("b"), None),
+            command_card(3, Some(30), Some("q"), None),
+        ],
+        vec![np_slot(0, true), np_slot(1, false), np_slot(2, false)],
+        vec![grand_config(10, "arts", "damage")],
+    );
+    assert_eq!(pick_labels(&same_color), vec!["NP0", "C0", "C1"]);
+
+    let exquisite = extra_picks(
+        GrandClass::Caster,
+        vec![
+            command_card(0, Some(10), Some("b"), None),
+            command_card(1, Some(30), Some("q"), None),
+            command_card(2, Some(30), Some("b"), None),
+            command_card(3, Some(30), Some("q"), None),
+        ],
+        vec![np_slot(0, true), np_slot(1, false), np_slot(2, false)],
+        vec![grand_config(10, "arts", "damage")],
+    );
+    assert_eq!(pick_labels(&exquisite), vec!["NP0", "C0", "C1"]);
+
+    let unrestricted = extra_picks(
+        GrandClass::Caster,
+        vec![
+            command_card(0, Some(10), Some("b"), None),
+            command_card(1, Some(30), Some("b"), None),
+            command_card(2, Some(30), Some("b"), None),
+            command_card(3, Some(30), Some("b"), None),
+        ],
+        vec![np_slot(0, true), np_slot(1, false), np_slot(2, false)],
+        vec![grand_config(10, "arts", "damage")],
+    );
+    assert_eq!(pick_labels(&unrestricted), vec!["NP0", "C0", "C1"]);
+}
+
+#[test]
+fn shared_default_deputy_np_uses_same_then_exquisite_then_unrestricted_cards() {
+    let same_color = extra_picks(
+        GrandClass::Caster,
+        vec![
+            command_card(0, Some(10), Some("a"), None),
+            command_card(1, Some(20), Some("a"), None),
+            command_card(2, Some(30), Some("b"), None),
+            command_card(3, Some(30), Some("q"), None),
+        ],
+        vec![np_slot(0, false), np_slot(1, true), np_slot(2, false)],
+        vec![
+            grand_config(10, "arts", "damage"),
+            grand_config_at(1, 20, "arts", "damage"),
+        ],
+    );
+    assert_eq!(pick_labels(&same_color), vec!["NP1", "C0", "C1"]);
+
+    let exquisite = extra_picks(
+        GrandClass::Caster,
+        vec![
+            command_card(0, Some(10), Some("a"), None),
+            command_card(1, Some(30), Some("q"), None),
+            command_card(2, Some(30), Some("b"), None),
+        ],
+        vec![np_slot(0, false), np_slot(1, true), np_slot(2, false)],
+        vec![
+            grand_config(10, "arts", "damage"),
+            grand_config_at(1, 20, "buster", "damage"),
+        ],
+    );
+    assert_eq!(pick_labels(&exquisite), vec!["NP1", "C0", "C1"]);
+
+    let unrestricted = extra_picks(
+        GrandClass::Caster,
+        vec![
+            command_card(0, Some(10), Some("b"), None),
+            command_card(1, Some(10), Some("b"), None),
+            command_card(2, Some(20), Some("b"), None),
+            command_card(3, Some(30), Some("b"), None),
+        ],
+        vec![np_slot(0, false), np_slot(1, true), np_slot(2, false)],
+        vec![
+            grand_config(10, "arts", "damage"),
+            grand_config_at(1, 20, "arts", "damage"),
+        ],
+    );
+    assert_eq!(pick_labels(&unrestricted), vec!["NP1", "C0", "C1"]);
+}
+
+#[test]
+fn shared_default_command_cards_use_same_then_exquisite_then_unrestricted() {
+    let same_color = extra_picks(
+        GrandClass::Caster,
+        vec![
+            command_card(0, Some(10), Some("b"), None),
+            command_card(1, Some(10), Some("b"), None),
+            command_card(2, Some(30), Some("b"), None),
+            command_card(3, Some(30), Some("a"), None),
+            command_card(4, Some(30), Some("q"), None),
+        ],
+        Vec::new(),
+        vec![grand_config(10, "arts", "damage")],
+    );
+    assert_eq!(pick_labels(&same_color), vec!["C0", "C1", "C2"]);
+
+    let exquisite = extra_picks(
+        GrandClass::Caster,
+        vec![
+            command_card(0, Some(10), Some("b"), None),
+            command_card(1, Some(10), Some("a"), None),
+            command_card(2, Some(30), Some("q"), None),
+            command_card(3, Some(30), Some("b"), None),
+        ],
+        Vec::new(),
+        vec![grand_config(10, "arts", "damage")],
+    );
+    assert_eq!(pick_labels(&exquisite), vec!["C0", "C1", "C2"]);
+
+    let unrestricted = extra_picks(
+        GrandClass::Caster,
+        vec![
+            command_card(0, Some(10), Some("b"), None),
+            command_card(1, Some(10), Some("q"), None),
+            command_card(2, Some(30), Some("b"), None),
+            command_card(3, Some(30), Some("q"), None),
+        ],
+        Vec::new(),
+        vec![grand_config(10, "arts", "damage")],
+    );
+    assert_eq!(pick_labels(&unrestricted), vec!["C0", "C1", "C2"]);
+}
+
+#[test]
+fn shared_default_caster_original_hand_picks_arts_chain_with_main_np() {
+    let picks = extra_picks(
+        GrandClass::Caster,
+        vec![
+            command_card(0, Some(10), Some("a"), None),
+            command_card(1, Some(30), Some("q"), None),
+            command_card(2, Some(30), Some("a"), None),
+            command_card(3, Some(30), Some("a"), None),
+            command_card(4, Some(30), Some("b"), None),
+        ],
+        vec![np_slot(0, true), np_slot(1, false), np_slot(2, false)],
+        vec![grand_config(10, "arts", "damage")],
+    );
+
+    assert_eq!(pick_labels(&picks), vec!["NP0", "C0", "C2"]);
+}
+
+#[test]
+fn shared_default_main_np_exquisite_chain_uses_available_cards() {
+    for grand_class in [
+        GrandClass::Extra1Earth,
+        GrandClass::Assassin,
+        GrandClass::Archer,
+        GrandClass::Caster,
+    ] {
         let picks = extra_picks(
             grand_class,
             vec![
@@ -4810,21 +5316,26 @@ fn extra_earth_without_optional_single_skips_single_related_rules() {
             vec![grand_config(10, "buster", "damage")],
         );
 
-        assert_eq!(pick_labels(&picks), vec!["NP0", "C1", "C0"]);
+        assert_eq!(pick_labels(&picks), vec!["NP0", "C0", "C2"]);
     }
 }
 
 #[test]
-fn extra_filler_prefers_main_then_deputy_then_other_and_b_a_q() {
-    for grand_class in [GrandClass::Extra2Water, GrandClass::Assassin] {
+fn shared_default_fallback_prefers_main_then_deputy_then_other_and_b_a_q() {
+    for grand_class in [
+        GrandClass::Extra2Water,
+        GrandClass::Assassin,
+        GrandClass::Archer,
+        GrandClass::Caster,
+    ] {
         let picks = extra_picks(
             grand_class,
             vec![
-                command_card(0, Some(30), Some("a"), None),
+                command_card(0, Some(30), None, None),
                 command_card(1, Some(20), Some("b"), None),
-                command_card(2, Some(10), Some("b"), None),
-                command_card(3, Some(10), Some("q"), None),
-                command_card(4, Some(10), Some("a"), None),
+                command_card(2, Some(10), Some("q"), None),
+                command_card(3, Some(30), Some("q"), None),
+                command_card(4, Some(10), Some("b"), None),
             ],
             Vec::new(),
             vec![
@@ -4833,7 +5344,7 @@ fn extra_filler_prefers_main_then_deputy_then_other_and_b_a_q() {
             ],
         );
 
-        assert_eq!(pick_labels(&picks), vec!["C2", "C4", "C3"]);
+        assert_eq!(pick_labels(&picks), vec!["C4", "C2", "C1"]);
     }
 }
 
@@ -4850,9 +5361,9 @@ fn assassin_grand_uses_default_np_fallbacks_and_incomplete_hand_order() {
         command_card(3, Some(10), Some("a"), None),
     ];
     for (main_ready, deputy_ready, expected) in [
-        (true, true, vec!["NP0", "NP1", "C3"]),
+        (true, true, vec!["NP0", "NP1", "C2"]),
         (true, false, vec!["NP0", "C2", "C3"]),
-        (false, true, vec!["NP1", "C3", "C1"]),
+        (false, true, vec!["NP1", "C2", "C1"]),
     ] {
         let picks = extra_picks(
             GrandClass::Assassin,
@@ -5250,8 +5761,8 @@ fn custom_grand_rule_accepts_any_servant_slots() {
 }
 
 #[test]
-fn custom_grand_rule_takes_priority_before_builtin_rules() {
-    let scene = empty_advanced_scene();
+fn grand_attack_uses_each_turns_rules_before_builtin_rules_and_repeats_the_last() {
+    let mut scene = empty_advanced_scene();
     let cards = vec![
         command_card(0, Some(10), Some("q"), None),
         command_card(1, Some(10), Some("a"), None),
@@ -5264,7 +5775,7 @@ fn custom_grand_rule_takes_priority_before_builtin_rules() {
         grand_config(10, "buster", "damage"),
         grand_config_at(1, 20, "arts", "damage"),
     ];
-    let strategy = custom_strategy(GrandCardRuleConfig {
+    let project_strategy = custom_strategy(GrandCardRuleConfig {
         id: "custom_1".into(),
         name: "先打副手红卡".into(),
         slots: vec![
@@ -5273,18 +5784,46 @@ fn custom_grand_rule_takes_priority_before_builtin_rules() {
             custom_rule_slot(Some(10), "np", "any"),
         ],
     });
-
-    let picks = choose_advanced_auto_picks(
-        &scene,
-        &cards,
-        &nps,
-        &[Some(10), Some(20), Some(30)],
-        &[false, false, false],
-        &grands,
-        &strategy,
-    );
-
-    assert_eq!(pick_labels(&picks), vec!["C2", "C0", "NP0"]);
+    let second_turn = custom_strategy(GrandCardRuleConfig {
+        id: "custom_2".into(),
+        name: "先打主手宝具".into(),
+        slots: vec![
+            custom_rule_slot(Some(10), "np", "any"),
+            custom_rule_slot(Some(10), "command", "quick"),
+            custom_rule_slot(Some(20), "command", "buster"),
+        ],
+    });
+    scene.turns = vec![
+        crate::AdvancedBattleTurn {
+            id: "first".into(),
+            actions: vec![],
+            grand_card_strategy: None,
+        },
+        crate::AdvancedBattleTurn {
+            id: "second".into(),
+            actions: vec![],
+            grand_card_strategy: Some(second_turn),
+        },
+    ];
+    for (prepared_turn_count, expected) in [
+        (0, ["C2", "C0", "NP0"]),
+        (1, ["C2", "C0", "NP0"]),
+        (2, ["NP0", "C0", "C2"]),
+        (3, ["NP0", "C0", "C2"]),
+    ] {
+        let strategy =
+            grand_card_strategy_for_attack(&scene, prepared_turn_count, &project_strategy);
+        let picks = choose_advanced_auto_picks(
+            &scene,
+            &cards,
+            &nps,
+            &[Some(10), Some(20), Some(30)],
+            &[false, false, false],
+            &grands,
+            strategy,
+        );
+        assert_eq!(pick_labels(&picks), expected);
+    }
 }
 
 #[test]
@@ -5713,6 +6252,18 @@ fn run_config_round_trips_assassin_grand_class() {
     assert_eq!(cfg.grand_class, GrandClass::Assassin);
     let serialized = serde_json::to_value(&cfg).unwrap();
     assert_eq!(serialized["grandClass"], serde_json::json!("assassin"));
+}
+
+#[test]
+fn run_config_round_trips_archer_grand_class() {
+    let mut payload = minimal_run_config_json();
+    payload["grandClass"] = serde_json::json!("archer");
+
+    let cfg: RunConfig = serde_json::from_value(payload).unwrap();
+
+    assert_eq!(cfg.grand_class, GrandClass::Archer);
+    let serialized = serde_json::to_value(&cfg).unwrap();
+    assert_eq!(serialized["grandClass"], serde_json::json!("archer"));
 }
 
 #[test]
@@ -6156,6 +6707,67 @@ fn support_level_filter_reports_first_mismatch_per_panel() {
     );
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ApRecoverySearchStep {
+    Scan(ApRecoveryItem),
+    TapScrollbar(u32, u32),
+}
+
+fn trace_ap_recovery_search(
+    available: &[ApRecoveryItem],
+    matching_item: Option<ApRecoveryItem>,
+    screen_size: (u32, u32),
+) -> (ApRecoverySearchOutcome, Vec<ApRecoverySearchStep>) {
+    let mut steps = Vec::new();
+    let outcome = search_ap_recovery_pages(
+        &mut steps,
+        available,
+        |steps, items| {
+            Ok(items.into_iter().any(|item| {
+                steps.push(ApRecoverySearchStep::Scan(item.item));
+                Some(item.item) == matching_item
+            }))
+        },
+        |steps, point| {
+            let (x, y) = point.to_physical(screen_size.0, screen_size.1);
+            steps.push(ApRecoverySearchStep::TapScrollbar(x, y));
+            true
+        },
+    )
+    .unwrap();
+    (outcome, steps)
+}
+
+#[test]
+fn ap_recovery_taps_the_scaled_scrollbar_once_before_checking_the_bottom() {
+    use ApRecoveryItem::{Bronze, Gold};
+    use ApRecoverySearchStep::{Scan, TapScrollbar};
+
+    for (screen_size, (x, y)) in [
+        ((1920, 1080), (1520, 820)),
+        ((2560, 1440), (2026, 1093)),
+        ((1280, 720), (1013, 546)),
+    ] {
+        let (outcome, steps) = trace_ap_recovery_search(&[Gold, Bronze], Some(Bronze), screen_size);
+        assert_eq!(outcome, ApRecoverySearchOutcome::Handled);
+        assert_eq!(steps, [Scan(Gold), TapScrollbar(x, y), Scan(Bronze)]);
+    }
+}
+
+#[test]
+fn ap_recovery_skips_the_scrollbar_if_the_top_matches_or_the_bottom_has_no_candidates() {
+    use ApRecoveryItem::{Bronze, Gold};
+    use ApRecoverySearchStep::Scan;
+
+    let (outcome, steps) = trace_ap_recovery_search(&[Gold, Bronze], Some(Gold), (1920, 1080));
+    assert_eq!(outcome, ApRecoverySearchOutcome::Handled);
+    assert_eq!(steps, [Scan(Gold)]);
+
+    let (outcome, steps) = trace_ap_recovery_search(&[Gold], None, (1920, 1080));
+    assert_eq!(outcome, ApRecoverySearchOutcome::NoBottomCandidates);
+    assert_eq!(steps, [Scan(Gold)]);
+}
+
 #[test]
 fn ap_recovery_template_maps_frontend_items_to_template_keys() {
     assert_eq!(
@@ -6284,31 +6896,46 @@ fn ap_recovery_limits_report_no_candidate_after_every_cap_is_reached() {
 }
 
 #[test]
-fn ap_recovery_waits_half_a_second_between_item_and_confirmation_steps() {
+fn ap_recovery_defaults_to_one_second_before_confirmation() {
+    let cfg: RunConfig = serde_json::from_value(minimal_run_config_json()).unwrap();
+    assert_eq!(cfg.ap_recovery_confirm_wait_ms, 1_000);
+    let mut json = minimal_run_config_json();
+    json["apRecoveryConfirmWaitMs"] = serde_json::json!(2_500);
+    let cfg: RunConfig = serde_json::from_value(json).unwrap();
+    assert_eq!(cfg.ap_recovery_confirm_wait_ms, 2_500);
     assert_eq!(AP_RECOVERY_TAP_SETTLE, Duration::from_millis(500));
 }
 
 #[test]
-fn ap_recovery_confirm_region_uses_dialog_layout_for_each_item_group() {
+fn ap_recovery_confirmation_always_waits_at_least_500_ms() {
+    for wait_ms in [0, 1, 499, 500] {
+        assert_eq!(
+            ap_recovery_confirm_wait_duration(wait_ms),
+            Duration::from_millis(500)
+        );
+    }
+    assert_eq!(
+        ap_recovery_confirm_wait_duration(1_750),
+        Duration::from_millis(1_750)
+    );
+}
+
+#[test]
+fn ap_recovery_confirm_point_uses_dialog_layout_for_each_item_group() {
     for item in [ApRecoveryItem::Rainbow, ApRecoveryItem::Gold] {
-        let region = ap_recovery_confirm_region(item);
-        approx(region.x, AP_RECOVERY_CONFIRM_UPPER_REGION.x);
-        approx(region.y, AP_RECOVERY_CONFIRM_UPPER_REGION.y);
-        approx(region.w, AP_RECOVERY_CONFIRM_UPPER_REGION.w);
-        approx(region.h, AP_RECOVERY_CONFIRM_UPPER_REGION.h);
+        let point = ap_recovery_confirm_point(item);
+        approx(point.x, 0.66);
+        approx(point.y, 0.78);
     }
     for item in [
         ApRecoveryItem::Silver,
         ApRecoveryItem::Bronze,
         ApRecoveryItem::Copper,
     ] {
-        let region = ap_recovery_confirm_region(item);
-        approx(region.x, AP_RECOVERY_CONFIRM_LOWER_REGION.x);
-        approx(region.y, AP_RECOVERY_CONFIRM_LOWER_REGION.y);
-        approx(region.w, AP_RECOVERY_CONFIRM_LOWER_REGION.w);
-        approx(region.h, AP_RECOVERY_CONFIRM_LOWER_REGION.h);
+        let point = ap_recovery_confirm_point(item);
+        approx(point.x, 0.66);
+        approx(point.y, 0.81);
     }
-    assert_eq!(AP_RECOVERY_CONFIRM_TEMPLATE, "shared/button_dialog");
 }
 
 #[test]
@@ -6730,6 +7357,7 @@ fn turn_preparation_actions_preserves_configured_row_order() {
                 servant_id: None,
                 servant_is_support: false,
                 skill: Some("skill_3".into()),
+                skill_form_id: None,
                 skill_selection: None,
                 target: Some("servant_2".into()),
                 target_member_id: None,
@@ -6801,6 +7429,58 @@ fn tick_scene_state_failed_first_read_executes_default_index_zero() {
 }
 
 #[test]
+fn initial_hud_read_waits_and_uses_the_second_wave_once_confirmed() {
+    let mut battle = BattleState::new();
+    let started_at = Instant::now();
+    assert_eq!(
+        battle.initial_hud_read_gate(true, None, started_at),
+        HudReadGate::Waiting { started_at }
+    );
+
+    let scene = Some((2, 2));
+    let next_poll = started_at + Duration::from_millis(300);
+    assert_eq!(
+        battle.initial_hud_read_gate(true, scene, next_poll),
+        HudReadGate::Ready
+    );
+    let tick = tick_scene_state(
+        battle.last_screen_scene,
+        battle.current_scene_index,
+        battle.executed_scene_index,
+        scene.map(|(current, _)| current),
+    );
+    assert_eq!(tick.current_scene_index, 1);
+    assert!(tick.needs_exec);
+
+    battle.last_screen_scene = tick.last_screen_scene;
+    assert_eq!(
+        battle.initial_hud_read_gate(true, None, next_poll),
+        HudReadGate::Ready
+    );
+}
+
+#[test]
+fn initial_hud_read_with_config_times_out_if_the_wave_is_still_unknown() {
+    let mut battle = BattleState::new();
+    let started_at = Instant::now();
+    battle.initial_hud_read_gate(true, None, started_at);
+
+    assert_eq!(
+        battle.initial_hud_read_gate(true, None, started_at + BATTLE_HUD_READ_TIMEOUT),
+        HudReadGate::TimedOut
+    );
+}
+
+#[test]
+fn initial_hud_read_does_not_wait_when_scene_is_not_required() {
+    let mut battle = BattleState::new();
+    assert_eq!(
+        battle.initial_hud_read_gate(false, None, Instant::now()),
+        HudReadGate::Ready
+    );
+}
+
+#[test]
 fn post_attack_hud_read_gate_continues_when_hud_read_succeeds() {
     let now = Instant::now();
     let gate = post_attack_hud_read_gate(
@@ -6809,43 +7489,42 @@ fn post_attack_hud_read_gate_continues_when_hud_read_succeeds() {
         Some((2, 3)),
         None,
         now,
-        POST_ATTACK_HUD_READ_TIMEOUT,
+        BATTLE_HUD_READ_TIMEOUT,
     );
 
-    assert_eq!(gate, PostAttackHudReadGate::Ready);
+    assert_eq!(gate, HudReadGate::Ready);
 }
 
 #[test]
 fn post_attack_hud_read_gate_waits_before_timeout() {
     let now = Instant::now();
-    let gate =
-        post_attack_hud_read_gate(false, true, None, None, now, POST_ATTACK_HUD_READ_TIMEOUT);
+    let gate = post_attack_hud_read_gate(false, true, None, None, now, BATTLE_HUD_READ_TIMEOUT);
 
-    assert_eq!(gate, PostAttackHudReadGate::Waiting { started_at: now });
+    assert_eq!(gate, HudReadGate::Waiting { started_at: now });
 }
 
 #[test]
 fn post_attack_hud_read_gate_times_out_to_legacy_progression() {
     let started_at = Instant::now();
-    let now = started_at + POST_ATTACK_HUD_READ_TIMEOUT + Duration::from_millis(1);
+    let now = started_at + BATTLE_HUD_READ_TIMEOUT + Duration::from_millis(1);
     let gate = post_attack_hud_read_gate(
         false,
         true,
         None,
         Some(started_at),
         now,
-        POST_ATTACK_HUD_READ_TIMEOUT,
+        BATTLE_HUD_READ_TIMEOUT,
     );
 
-    assert_eq!(gate, PostAttackHudReadGate::TimedOut);
+    assert_eq!(gate, HudReadGate::TimedOut);
 }
 
 #[test]
 fn post_attack_hud_read_gate_does_not_delay_advanced_mode() {
     let now = Instant::now();
-    let gate = post_attack_hud_read_gate(true, true, None, None, now, POST_ATTACK_HUD_READ_TIMEOUT);
+    let gate = post_attack_hud_read_gate(true, true, None, None, now, BATTLE_HUD_READ_TIMEOUT);
 
-    assert_eq!(gate, PostAttackHudReadGate::Ready);
+    assert_eq!(gate, HudReadGate::Ready);
 }
 
 #[test]
@@ -6900,63 +7579,104 @@ fn attack_submission_wait_gate_recovers_when_attack_screen_stays_visible() {
     assert_eq!(gate, AttackSubmissionWaitGate::TimedOut);
 }
 
-#[test]
-fn grand_support_section_requires_seen_then_two_misses_before_exhausted() {
-    let mut seen = false;
-    let mut misses = 0;
-
-    assert!(!support_grand_section_exhausted_after_probe(
-        Some(false),
-        &mut seen,
-        &mut misses
-    ));
-    assert!(!seen);
-    assert_eq!(misses, 0);
-
-    assert!(!support_grand_section_exhausted_after_probe(
-        Some(true),
-        &mut seen,
-        &mut misses
-    ));
-    assert!(seen);
-    assert_eq!(misses, 0);
-
-    assert!(!support_grand_section_exhausted_after_probe(
-        Some(false),
-        &mut seen,
-        &mut misses
-    ));
-    assert_eq!(misses, 1);
-    assert!(support_grand_section_exhausted_after_probe(
-        Some(false),
-        &mut seen,
-        &mut misses
-    ));
+fn grand_page_probe(ys: &[f64], scores: &[Option<f64>]) -> SupportGrandPageProbe {
+    let mut diagnostics: crate::screen::SupportDiagnostics =
+        serde_json::from_value(serde_json::json!({
+            "listRegion": {"x": 0.177, "y": 0.233, "w": 0.466, "h": 0.76},
+            "nameCandidates": [], "npCandidates": [], "fragmentCount": 0
+        }))
+        .unwrap();
+    diagnostics.confirm_button_anchors = ys.iter().map(|&y| anchor_at_y(y)).collect();
+    diagnostics.grand_icon_anchor_scores = scores.to_vec();
+    SupportGrandPageProbe::from_diagnostics(&diagnostics)
 }
 
 #[test]
-fn grand_support_section_ignores_unavailable_probe() {
-    let mut seen = true;
-    let mut misses = 1;
+fn mixed_grand_page_ends_the_scan_without_waiting_for_an_all_ordinary_page() {
+    for scores in [
+        vec![Some(0.96), Some(0.20)],
+        vec![Some(0.96), Some(0.95), Some(0.20)],
+    ] {
+        let ys = [0.33, 0.61, 0.89];
+        let probe = grand_page_probe(&ys[..scores.len()], &scores);
+        assert!(probe.exhausted());
+        // Even a scrollable list must end this Grand scan without another swipe.
+        assert!(support_list_exhausted(probe.exhausted(), || Ok(false)).unwrap());
+    }
+}
 
-    assert!(!support_grand_section_exhausted_after_probe(
-        None,
-        &mut seen,
-        &mut misses
-    ));
-    assert!(seen);
-    assert_eq!(misses, 1);
+#[test]
+fn first_page_with_only_ordinary_rows_already_ends_the_grand_scan() {
+    assert!(grand_page_probe(&[0.33, 0.61], &[Some(0.20), Some(0.18)]).exhausted());
+}
+
+#[test]
+fn all_grand_rows_continue_scanning() {
+    let probe = grand_page_probe(&[0.33, 0.61], &[Some(0.96), Some(0.94)]);
+    assert!(!probe.exhausted());
+    assert!(!support_list_exhausted(probe.exhausted(), || Ok(false)).unwrap());
+}
+
+#[test]
+fn unconfirmed_or_missing_row_scores_do_not_establish_a_grand_boundary() {
+    for scores in [
+        vec![None, None],
+        vec![],
+        vec![Some(0.96)],
+        vec![Some(f64::NAN), Some(2.0)],
+    ] {
+        assert!(!grand_page_probe(&[0.33, 0.61], &scores).exhausted());
+    }
+    assert!(!grand_page_probe(&[], &[]).exhausted());
+}
+
+#[test]
+fn icons_hidden_by_the_header_or_clipped_at_the_bottom_are_not_ordinary_rows() {
+    let probe = grand_page_probe(&[0.24, 0.53, 0.99], &[Some(0.20), Some(0.96), Some(0.10)]);
+    assert!(!probe.exhausted());
+    assert!(support_grand_section_probe_message(&probe).contains("未确认行=2"));
+}
+
+#[test]
+fn mixed_page_keeps_grand_candidates_but_rejects_ordinary_and_unconfirmed_candidates() {
+    let probe = grand_page_probe(&[0.33, 0.61, 0.89], &[Some(0.96), Some(0.20), None]);
+    let mut grand = support_row(None, vec![], vec![]);
+    grand.score_anchor = Some(anchor_at_y(0.33));
+    let mut ordinary = grand.clone();
+    ordinary.score_anchor = Some(anchor_at_y(0.61));
+    let mut unconfirmed = grand.clone();
+    unconfirmed.score_anchor = Some(anchor_at_y(0.89));
+    assert!(probe.exhausted());
+    // The Grand row on the boundary page is still eligible for selection.
+    assert!(probe.allows_candidate(true, &grand));
+    assert!(!probe.allows_candidate(true, &ordinary));
+    assert!(!probe.allows_candidate(true, &unconfirmed));
+    // Ordinary mode does not acquire a new icon requirement.
+    assert!(probe.allows_candidate(false, &ordinary));
+    assert!(probe.allows_candidate(false, &unconfirmed));
+}
+
+#[test]
+fn name_only_candidates_use_the_matching_row_not_a_nearby_grand_row() {
+    let probe = grand_page_probe(&[0.33, 0.61], &[Some(0.96), Some(0.20)]);
+    let mut row = support_row(None, vec![], vec![]);
+    row.row_region.y = 0.446;
+    assert!(probe.allows_candidate(true, &row));
+    row.row_region.y = 0.726;
+    assert!(!probe.allows_candidate(true, &row));
+    row.row_region.y = 0.99;
+    assert!(!probe.allows_candidate(true, &row));
 }
 
 #[test]
 fn support_not_found_scroll_message_labels_grand_and_normal_scans() {
     assert_eq!(
         support_not_found_scroll_message("Ｕ－奥尔加玛丽", true, 1),
-        "未找到从者 Ｕ－奥尔加玛丽 [冠位]，继续滚动识别冠位从者 (第 1 次)"
+        "未找到从者 Ｕ－奥尔加玛丽 [冠位模式]，继续滚动 (第 1 次)"
     );
     assert_eq!(
         support_not_found_scroll_message("Ｕ－奥尔加玛丽", false, 1),
-        "未找到从者 Ｕ－奥尔加玛丽 [非冠位]，继续滚动 (第 1 次)"
+        "未找到从者 Ｕ－奥尔加玛丽 [普通模式]，继续滚动 (第 1 次)"
     );
 }
 
@@ -7062,6 +7782,18 @@ fn format_scroll_debug_lists_sorted_anchor_positions() {
     assert!(msg.contains("n=3"));
     assert!(msg.contains("swipe=0.78→0.28"));
     assert!(msg.contains("(588ms+400ms settle)"));
+}
+
+#[test]
+fn support_scroll_preserves_adb_wait_and_only_shortens_streamed_input() {
+    assert_eq!(
+        support_scroll_redraw_wait(crate::touch::TouchTiming::CommandBased),
+        Duration::from_millis(450)
+    );
+    assert_eq!(
+        support_scroll_redraw_wait(crate::touch::TouchTiming::Streamed),
+        Duration::from_millis(150)
+    );
 }
 
 #[test]
@@ -7291,4 +8023,381 @@ fn mismatch_from_ce_result_full_gate_mismatch_reason_contains_scores_but_not_sum
         "reason must not contain variant summary"
     );
     assert_reason_and_debug(&mismatch, mismatch.reason(), &["完整匹配"]);
+}
+
+fn scrollbar_tip(found: bool, x: f64, y: f64) -> crate::screen::ElementMatch {
+    crate::screen::ElementMatch {
+        found,
+        x,
+        y,
+        score: if found { 0.97 } else { 0.5 },
+        region: None,
+    }
+}
+
+#[test]
+fn support_scrollbar_middle_and_long_thumb_are_not_exhausted_on_first_scan() {
+    let mut progress = SupportScrollEndProgress::default();
+    for (top, bottom) in [(0.335, 0.395), (0.252, 0.85)] {
+        assert_eq!(
+            progress.observe(
+                &scrollbar_tip(true, 0.980, top),
+                &scrollbar_tip(true, 0.979, bottom),
+                false,
+                0
+            ),
+            SupportScrollEndDecision::Scrollable
+        );
+    }
+}
+
+#[test]
+fn support_scrollbar_requires_a_valid_thumb_pair_at_the_bottom() {
+    let mut progress = SupportScrollEndProgress::default();
+    assert_eq!(
+        progress.observe(
+            &scrollbar_tip(true, 0.98, 0.91),
+            &scrollbar_tip(true, 0.98, 0.96),
+            true,
+            2
+        ),
+        SupportScrollEndDecision::AtEnd
+    );
+    for (top, bottom) in [
+        (
+            scrollbar_tip(false, 0.98, 0.91),
+            scrollbar_tip(true, 0.98, 0.96),
+        ),
+        (
+            scrollbar_tip(true, 0.98, 0.91),
+            scrollbar_tip(false, 0.98, 0.96),
+        ),
+        (
+            scrollbar_tip(true, 0.90, 0.91),
+            scrollbar_tip(true, 0.98, 0.96),
+        ),
+        (
+            scrollbar_tip(true, 0.98, 0.97),
+            scrollbar_tip(true, 0.98, 0.96),
+        ),
+    ] {
+        assert_eq!(
+            progress.observe(&top, &bottom, true, 2),
+            SupportScrollEndDecision::Unconfirmed
+        );
+    }
+    // A bottom-region false positive elsewhere cannot exhaust a middle thumb.
+    assert_eq!(
+        progress.observe(
+            &scrollbar_tip(true, 0.98, 0.335),
+            &scrollbar_tip(true, 0.98, 0.395),
+            true,
+            0
+        ),
+        SupportScrollEndDecision::Scrollable
+    );
+}
+
+#[test]
+fn support_scrollbar_absence_needs_an_intervening_scroll_attempt() {
+    let mut progress = SupportScrollEndProgress::default();
+    let missing = scrollbar_tip(false, 0.0, 0.0);
+    assert_eq!(
+        progress.observe(&missing, &missing, false, 0),
+        SupportScrollEndDecision::Unconfirmed
+    );
+    assert_eq!(
+        progress.observe(&missing, &missing, false, 0),
+        SupportScrollEndDecision::Unconfirmed
+    );
+    assert_eq!(
+        progress.observe(&missing, &missing, false, 1),
+        SupportScrollEndDecision::NoScrollbar
+    );
+    // A new search starts from zero even if the previous one ended there.
+    assert_eq!(
+        progress.observe(&missing, &missing, false, 0),
+        SupportScrollEndDecision::Unconfirmed
+    );
+}
+
+#[test]
+fn support_scrollbar_visible_or_partial_observation_clears_pending_absence() {
+    let mut progress = SupportScrollEndProgress::default();
+    let missing = scrollbar_tip(false, 0.0, 0.0);
+    for partial in [false, true] {
+        assert_eq!(
+            progress.observe(&missing, &missing, false, 0),
+            SupportScrollEndDecision::Unconfirmed
+        );
+        progress.observe(
+            &scrollbar_tip(true, 0.98, 0.30),
+            &scrollbar_tip(!partial, 0.98, 0.50),
+            false,
+            1,
+        );
+        assert_eq!(
+            progress.observe(&missing, &missing, false, 2),
+            SupportScrollEndDecision::Unconfirmed
+        );
+    }
+    progress = SupportScrollEndProgress::default();
+    progress.observe(&missing, &missing, false, 5);
+    // Refresh resets the scroll counter, so an earlier miss is not reused.
+    assert_eq!(
+        progress.observe(&missing, &missing, false, 0),
+        SupportScrollEndDecision::Unconfirmed
+    );
+}
+
+#[test]
+fn support_class_search_mode_defaults_for_old_start_payloads() {
+    use crate::SupportClassFilterMode;
+    let config: RunConfig = serde_json::from_value(minimal_run_config_json()).unwrap();
+    assert_eq!(
+        config.support_class_filter_mode,
+        SupportClassFilterMode::CorrespondingClass
+    );
+    for (wire, mode) in [
+        (
+            "correspondingClass",
+            SupportClassFilterMode::CorrespondingClass,
+        ),
+        ("allClasses", SupportClassFilterMode::AllClasses),
+        ("both", SupportClassFilterMode::Both),
+    ] {
+        let mut payload = minimal_run_config_json();
+        payload["supportClassFilterMode"] = serde_json::json!(wire);
+        let config: RunConfig = serde_json::from_value(payload).unwrap();
+        assert_eq!(config.support_class_filter_mode, mode);
+    }
+}
+
+fn support_search_tap(
+    progress: &SupportClassSearchProgress,
+    mode: crate::SupportClassFilterMode,
+) -> Point {
+    match progress
+        .filter_action(Server::Jp, Some("caster"), mode, true, false)
+        .unwrap()
+    {
+        SupportClassFilterAction::Tap(point) => point,
+        _ => panic!("expected a class-tab tap"),
+    }
+}
+
+#[test]
+fn support_class_search_single_modes_repeat_the_same_tab_after_refresh() {
+    use crate::SupportClassFilterMode;
+    for (mode, expected) in [
+        (
+            SupportClassFilterMode::CorrespondingClass,
+            SUPPORT_TAB_CASTER,
+        ),
+        (SupportClassFilterMode::AllClasses, SUPPORT_TAB_ALL),
+    ] {
+        let mut progress = SupportClassSearchProgress::default();
+        for _ in 0..3 {
+            let point = support_search_tap(&progress, mode);
+            approx(point.x, expected.x);
+            approx(point.y, expected.y);
+            progress.tab_done = true;
+            assert!(progress
+                .filter_action(Server::Jp, Some("caster"), mode, true, false)
+                .is_none());
+            assert!(!progress.advance_to_all_classes(mode));
+            progress = SupportClassSearchProgress::default();
+        }
+    }
+    // Extrapolate the leftmost ALL from Saber/Archer's existing spacing.
+    approx(
+        SUPPORT_TAB_ALL.x,
+        SUPPORT_TAB_SABER.x - (SUPPORT_TAB_ARCHER.x - SUPPORT_TAB_SABER.x),
+    );
+}
+
+#[test]
+fn support_class_search_both_scans_class_then_all_before_each_refresh() {
+    use crate::SupportClassFilterMode;
+    let mode = SupportClassFilterMode::Both;
+    let mut progress = SupportClassSearchProgress::default();
+    for _ in 0..3 {
+        approx(support_search_tap(&progress, mode).x, SUPPORT_TAB_CASTER.x);
+        progress.tab_done = true;
+        assert!(progress.advance_to_all_classes(mode));
+        assert!(!progress.tab_done);
+        approx(support_search_tap(&progress, mode).x, SUPPORT_TAB_ALL.x);
+        progress.tab_done = true;
+        assert!(!progress.advance_to_all_classes(mode));
+        // The runner resets progress on refresh, selection, and new quests.
+        progress = SupportClassSearchProgress::default();
+    }
+}
+
+#[test]
+fn support_class_search_both_ends_at_mixed_grand_page_before_switching_or_refreshing() {
+    use crate::SupportClassFilterMode;
+    let mode = SupportClassFilterMode::Both;
+    let mut progress = SupportClassSearchProgress::default();
+    let mixed_page = grand_page_probe(&[0.33, 0.61], &[Some(0.96), Some(0.20)]);
+    assert!(support_list_exhausted(mixed_page.exhausted(), || Ok(false)).unwrap());
+    progress.tab_done = true;
+    assert!(progress.advance_to_all_classes(mode));
+    approx(support_search_tap(&progress, mode).x, SUPPORT_TAB_ALL.x);
+    progress.tab_done = true;
+    // Once ALL also reaches an ordinary row, the next action is refresh.
+    assert!(!progress.advance_to_all_classes(mode));
+}
+
+#[test]
+fn support_class_search_without_pinned_servant_never_taps_a_tab() {
+    use crate::SupportClassFilterMode;
+    for mode in [
+        SupportClassFilterMode::CorrespondingClass,
+        SupportClassFilterMode::AllClasses,
+        SupportClassFilterMode::Both,
+    ] {
+        let progress = SupportClassSearchProgress::default();
+        assert!(progress
+            .filter_action(Server::Cn, None, mode, true, false)
+            .is_none());
+    }
+}
+
+#[test]
+fn support_class_search_both_preserves_cn_extra_choice_across_all_scan_and_refresh() {
+    use crate::SupportClassFilterMode;
+    let mode = SupportClassFilterMode::Both;
+    let mut progress = SupportClassSearchProgress::default();
+    assert!(matches!(
+        progress.filter_action(Server::Cn, Some("foreigner"), mode, true, false),
+        Some(SupportClassFilterAction::CnExtra(_))
+    ));
+    progress.tab_done = true;
+    assert!(progress.advance_to_all_classes(mode));
+    match progress
+        .filter_action(Server::Cn, Some("foreigner"), mode, true, true)
+        .unwrap()
+    {
+        SupportClassFilterAction::Tap(point) => approx(point.x, SUPPORT_TAB_ALL.x),
+        _ => panic!("ALL must not configure the EXTRA dialog"),
+    }
+    progress = SupportClassSearchProgress::default();
+    match progress
+        .filter_action(Server::Cn, Some("foreigner"), mode, true, true)
+        .unwrap()
+    {
+        SupportClassFilterAction::Tap(point) => approx(point.x, SUPPORT_TAB_EXTRA.x),
+        _ => panic!("saved EXTRA choice only needs a tab tap after refresh"),
+    }
+    assert!(
+        matches!(progress.filter_action(Server::Cn, Some("foreigner"), SupportClassFilterMode::AllClasses, true, false),
+        Some(SupportClassFilterAction::Tap(point)) if point.x == SUPPORT_TAB_ALL.x)
+    );
+}
+
+#[test]
+fn grand_exhaustion_still_runs_the_scrollbar_probe_before_refreshing() {
+    for (grand_exhausted, scrollbar_exhausted, expected) in [
+        (true, false, true),
+        (true, true, true),
+        (false, false, false),
+        (false, true, true),
+    ] {
+        let mut calls = 0;
+        let exhausted = support_list_exhausted(grand_exhausted, || {
+            calls += 1;
+            Ok(scrollbar_exhausted)
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(exhausted, expected);
+    }
+}
+
+#[test]
+fn grand_exhaustion_does_not_hide_a_fatal_scrollbar_probe_error() {
+    let result = support_list_exhausted(true, || {
+        Err(crate::automation_error::AutomationError::Message(
+            "probe failed".into(),
+        ))
+    });
+    assert_eq!(result.unwrap_err().to_string(), "probe failed");
+}
+
+#[test]
+fn grand_exhaustion_debug_message_explains_mixed_and_unconfirmed_rows() {
+    assert_eq!(
+        support_grand_section_probe_message(&grand_page_probe(&[0.33, 0.61], &[Some(0.96), Some(0.20)])),
+        "冠位区域: 冠位行=1 普通行=1 未确认行=0 逐行=[#1 冠位=0.960, #2 普通=0.200] 判定=已出现普通助战，冠位区域扫描结束"
+    );
+    assert_eq!(
+        support_grand_section_probe_message(&grand_page_probe(&[0.33], &[None])),
+        "冠位区域: 冠位行=0 普通行=0 未确认行=1 逐行=[#1 未确认=未知] 判定=尚未确认普通助战，继续查找"
+    );
+}
+#[test]
+fn project_run_uses_saved_lineup_repeat_ap_and_stop_settings() {
+    let mut project =
+        crate::commands::projects::new_project("周回".into(), false, Default::default());
+    project.slots.swap(0, 2);
+    project.slots[1].servant_id = Some(9);
+    project.support_servant_id = Some(9);
+    project.slots[0].craft_essence_ids = vec![14, 15];
+    project.slots[0].craft_essence_mlb_required = false;
+    project.repeat_mode = Some(crate::ProjectRepeatMode::Count);
+    project.repeat_count = Some(12);
+    project.ap_recovery_items = vec![ApRecoveryItem::Gold, ApRecoveryItem::Rainbow];
+    project.ap_recovery_limits.gold = Some(3);
+    project.ap_recovery_limits.rainbow = Some(0);
+    project.recognition_settings = Some(crate::ProjectRecognitionSettings {
+        stop_on_five_star_ce_drop: Some(true),
+        five_star_ce_drop_target_count: Some(2),
+        ..Default::default()
+    });
+
+    let run = RunConfig::from_project(&project);
+    assert_eq!(run.support_slot_index, Some(0));
+    assert_eq!(run.support_servant_id, Some(9));
+    assert_eq!(
+        run.support_member_id.as_deref(),
+        Some(project.slots[0].id.as_str())
+    );
+    assert_eq!(run.support_craft_essence_ids, vec![14, 15]);
+    assert!(!run.support_craft_essence_mlb_required);
+    assert_eq!(run.servant_selections.len(), 1);
+    assert_eq!(
+        run.servant_selections[0].member_id.as_deref(),
+        Some(project.slots[1].id.as_str())
+    );
+    assert!(!run.repeat_mission);
+    assert_eq!(run.max_mission_runs, Some(12));
+    assert_eq!(run.ap_recovery_items, project.ap_recovery_items);
+    assert_eq!(run.ap_recovery_limits.gold, Some(3));
+    assert_eq!(run.ap_recovery_limits.rainbow, None);
+    assert!(run.stop_on_five_star_ce_drop);
+    assert_eq!(run.five_star_ce_drop_target_count, 2);
+}
+
+#[test]
+fn project_run_respects_repeat_modes_and_legacy_repeat_flag() {
+    use crate::ProjectRepeatMode::{Count, Infinite, Single};
+
+    let mut project =
+        crate::commands::projects::new_project("编队".into(), false, Default::default());
+    for (mode, count, legacy_repeat, expected_repeat) in [
+        (Some(Single), Some(12), true, false),
+        (Some(Infinite), Some(12), false, true),
+        (Some(Count), Some(0), true, false),
+        (None, None, true, true),
+        (None, None, false, false),
+    ] {
+        project.repeat_mode = mode;
+        project.repeat_count = count;
+        project.repeat_mission = legacy_repeat;
+        let normalized = crate::commands::projects::normalize_project(project.clone());
+        let run = RunConfig::from_project(&normalized);
+        assert_eq!(run.repeat_mission, expected_repeat);
+        assert_eq!(run.max_mission_runs, None);
+    }
 }

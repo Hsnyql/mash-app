@@ -91,11 +91,22 @@ vi.mock("@tauri-apps/api/event", () => ({
   emit: vi.fn(async () => {}),
 }));
 
+const servantPickerMock = vi.hoisted(() => ({
+  layout: "list" as "list" | "grid",
+  gridSize: "medium" as "small" | "medium" | "large",
+}));
+
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
     switch (cmd) {
       case "run_startup_migration":
         return { migrated: false, from: null, to: "/tmp/mash-app-data" };
+      case "current_profile":
+        return { id: "default", name: "默认配置", server: "JP" };
+      case "list_profiles":
+        return [{ id: "default", name: "默认配置", server: "JP" }];
+      case "get_team_verification":
+        return null;
       case "get_servants":
       case "get_craft_essences":
       case "get_mystic_codes":
@@ -105,6 +116,18 @@ vi.mock("@tauri-apps/api/core", () => ({
         return [];
       case "get_active_project_id":
         return null;
+      case "get_servant_picker_settings":
+        return { ...servantPickerMock };
+      case "update_servant_picker_settings":
+        if (args?.action === "toggleLayout") {
+          servantPickerMock.layout = servantPickerMock.layout === "list" ? "grid" : "list";
+        } else if (args?.action === "cycleGridSize") {
+          const next = { small: "medium", medium: "large", large: "small" } as const;
+          servantPickerMock.gridSize = next[servantPickerMock.gridSize];
+        } else {
+          throw new Error("无效的显示设置操作");
+        }
+        return { ...servantPickerMock };
       case "get_project_catalog":
         return { schemaVersion: 1, groups: [], ungroupedProjectIds: [] };
       case "get_grand_class_definitions":
@@ -132,7 +155,7 @@ vi.mock("@tauri-apps/api/core", () => ({
       case "pick_config_import_file":
         return null;
       case "list_exportable_configs":
-        return [];
+        return { sections: [], catalogWarning: null };
       case "export_configs":
         return null;
       case "preview_config_import":
@@ -145,6 +168,7 @@ vi.mock("@tauri-apps/api/core", () => ({
         return { importedProjects: [] };
       case "import_asset_bundle":
         return {
+          installedVersion: 2,
           importedServants: false,
           importedCraftEssences: false,
           servantFiles: 0,
@@ -238,10 +262,10 @@ vi.mock("@tauri-apps/api/core", () => ({
         return [];
       case "select_adb_device":
         return { connected: true, deviceName: args?.serial };
-      case "connect_adb_port":
-        return `127.0.0.1:${args?.port}`;
-      case "reset_bluestacks_adb_connection":
-        return { ok: true, steps: [] };
+      case "connect_adb_device":
+        return `${args?.host}:${args?.port}`;
+      case "reset_adb_connection":
+        throw new Error("请先在状态栏选择或连接 ADB 设备");
       case "get_use_bluestack":
         return false;
       case "get_server":
@@ -307,6 +331,8 @@ vi.mock("@tauri-apps/api/core", () => ({
         };
       case "should_check_updates_today":
         return false;
+      case "get_packet_capture_workspace":
+        return { capture: { phase: "idle", serial: null, message: "" }, history: { revision: 0, records: [], defaultRecordId: null } };
       case "mark_update_checked_today":
         return null;
       // Default to "no portrait on disk" so component tests render
@@ -328,14 +354,12 @@ vi.mock("@tauri-apps/api/core", () => ({
   convertFileSrc: (path: string) => `asset://${path}`,
 }));
 
-vi.mock("@tauri-apps/plugin-updater", () => ({
-  check: vi.fn(async () => null),
-}));
-
 // Reset DOM + mock state between tests so one component leaking state
 // into the next can't mask a real regression.
 afterEach(() => {
   cleanup();
+  servantPickerMock.layout = "list";
+  servantPickerMock.gridSize = "medium";
   vi.clearAllMocks();
   installConsoleErrorFilter();
 });

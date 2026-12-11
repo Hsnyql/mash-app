@@ -1,10 +1,11 @@
 use super::*;
 
 #[test]
-fn adb_selection_revision_is_runtime_only() {
+fn adb_selection_lifecycle_is_runtime_only() {
     let settings = AdbDeviceSettings {
         selected_adb_serial: Some("emulator-5554".into()),
         selection_revision: 42,
+        selection_closing: true,
     };
     let json = serde_json::to_value(&settings).unwrap();
     assert_eq!(
@@ -13,6 +14,7 @@ fn adb_selection_revision_is_runtime_only() {
     );
     let loaded: AdbDeviceSettings = serde_json::from_value(json).unwrap();
     assert_eq!(loaded.selection_revision, 0);
+    assert!(!loaded.selection_closing);
     assert_eq!(loaded.selected_adb_serial, settings.selected_adb_serial);
 }
 
@@ -293,4 +295,96 @@ fn loading_normalizes_bond_max_auto_stop_to_disable_level_up() {
 
     assert!(!normalized.stop_on_bond_level_up);
     assert!(normalized.stop_on_bond_max_level);
+}
+
+#[test]
+fn ap_recovery_wait_defaults_for_legacy_settings_and_round_trips_milliseconds() {
+    let legacy: RecognitionSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+    assert_eq!(legacy.ap_recovery_confirm_wait_ms, 1_000);
+    assert_eq!(
+        RecognitionSettings::default().ap_recovery_confirm_wait_ms,
+        1_000
+    );
+    let settings = RecognitionSettings {
+        ap_recovery_confirm_wait_ms: 1_750,
+        ..legacy
+    };
+    let json = serde_json::to_value(settings).unwrap();
+    assert_eq!(json["apRecoveryConfirmWaitMs"], 1_750);
+    let restored: RecognitionSettings = serde_json::from_value(json).unwrap();
+    assert_eq!(restored.ap_recovery_confirm_wait_ms, 1_750);
+}
+
+#[test]
+fn ap_recovery_wait_requires_at_least_500_ms_and_rejects_excessive_waits() {
+    for value in [500, 1_000, 1_750, AP_RECOVERY_CONFIRM_WAIT_MS_MAX] {
+        assert_eq!(normalize_ap_recovery_confirm_wait_ms(value).unwrap(), value);
+    }
+    for value in [0, 1, 499] {
+        assert!(normalize_ap_recovery_confirm_wait_ms(value).is_err());
+    }
+    assert!(normalize_ap_recovery_confirm_wait_ms(AP_RECOVERY_CONFIRM_WAIT_MS_MAX + 1).is_err());
+    for value in [serde_json::json!(-1), serde_json::json!(1.5)] {
+        assert!(
+            serde_json::from_value::<RecognitionSettings>(serde_json::json!({
+                "apRecoveryConfirmWaitMs": value
+            }))
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn update_notes_show_only_versions_after_the_installed_version_through_the_target() {
+    let history = serde_json::json!({
+        "0.35.0": "未来版本",
+        "0.34.0": "目标版本的重复记录",
+        "0.33.0": "较新的中间版本",
+        "0.32.0": "较旧的中间版本",
+        "0.31.0": "当前版本",
+        "0.30.0": "更早版本"
+    });
+
+    assert_eq!(
+        update_notes::format_update_notes("0.31.0", "0.34.0", Some("目标版本"), &history)
+            .as_deref(),
+        Some("v0.34.0\n\n目标版本\n\nv0.33.0\n\n较新的中间版本\n\nv0.32.0\n\n较旧的中间版本")
+    );
+    assert_eq!(
+        update_notes::format_update_notes("0.33.0", "0.34.0", Some("目标版本"), &history)
+            .as_deref(),
+        Some("目标版本")
+    );
+}
+
+#[test]
+fn update_notes_keep_valid_history_and_fall_back_for_older_feeds() {
+    let history = serde_json::json!({
+        "0.34.0-beta.2": "之前的 Beta",
+        "0.34.0-beta.10": "中间 Beta",
+        "0.34.0-beta.11": false,
+        "0.34.0": "未来正式版",
+        "unknown": "无效版本"
+    });
+
+    assert_eq!(
+        update_notes::format_update_notes(
+            "0.34.0-beta.2",
+            "0.34.0-beta.12",
+            Some("Mash 0.34.0-beta.12"),
+            &history,
+        )
+        .as_deref(),
+        Some("v0.34.0-beta.10\n\n中间 Beta")
+    );
+    assert_eq!(
+        update_notes::format_update_notes(
+            "0.31.0",
+            "0.34.0",
+            Some("旧清单中的目标版本"),
+            &serde_json::Value::Null,
+        )
+        .as_deref(),
+        Some("旧清单中的目标版本")
+    );
 }

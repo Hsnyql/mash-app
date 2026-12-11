@@ -90,6 +90,73 @@ def _rank_up_quest_fixture(filename: str) -> np.ndarray:
     return image
 
 
+def _load_friend_request_assets():
+    resources = Path(__file__).resolve().parents[3] / "src-tauri/resources/servers"
+    mash_cv._load_templates(str(resources / "shared/templates"), key_prefix="shared")
+    mash_cv._load_templates(str(resources / "cn/templates"), append=True)
+    mash_cv._load_config(str(resources / "shared/cv.json"))
+    mash_cv._load_config(str(resources / "cn/cv.json"), merge=True)
+
+
+@pytest.mark.parametrize("size", ((2560, 1440), (1920, 1080), (1280, 720)))
+def test_friend_limit_dialog_is_detected_over_the_friend_request_page(size):
+    _load_friend_request_assets()
+    from mash_cv import cv as cv_module
+    fixture = Path(__file__).with_name("test_data") / "screenshots/battle_result_friend_limit_cn.png"
+    image = cv2.imread(str(fixture))
+    assert image is not None
+    # Only the three relevant regions of the real capture are retained; player data is omitted.
+    image = cv2.resize(image, size, interpolation=cv2.INTER_AREA)
+
+    assert cv_module._detect_screen(image)["screen"] == "BattleResultFriendRequest"
+    limit = cv_module._find_element_by_name(image, "BattleResultFriendRequest", "friend_limit_reached")
+    close = cv_module._find_element_by_name(image, "BattleResultFriendRequest", "friend_limit_close")
+    assert limit["found"]
+    assert close["found"]
+    assert close["x"] == pytest.approx(0.5, abs=0.01)
+    assert close["y"] == pytest.approx(0.78, abs=0.01)
+
+
+@pytest.mark.parametrize("filename", (
+    "battle_result_friend_request.png",
+    "battle_result_exp_level_up_cn.png",
+    "battle_result_bond_level_up_cn_level_6.png",
+))
+def test_friend_limit_probe_does_not_match_other_result_pages(filename):
+    _load_friend_request_assets()
+    from mash_cv import cv as cv_module
+    fixture = Path(__file__).with_name("test_data") / "screenshots" / filename
+    image = cv2.imread(str(fixture))
+    assert image is not None
+    assert not cv_module._find_element_by_name(
+        image, "BattleResultFriendRequest", "friend_limit_reached"
+    )["found"]
+
+
+def test_friend_limit_message_and_close_button_are_independent_probes():
+    _load_friend_request_assets()
+    from mash_cv import cv as cv_module
+    fixture = Path(__file__).with_name("test_data") / "screenshots/battle_result_friend_limit_cn.png"
+    image = cv2.imread(str(fixture))
+    assert image is not None
+    without_close = image.copy()
+    without_close[777:908, 729:1191] = 0
+    assert cv_module._find_element_by_name(
+        without_close, "BattleResultFriendRequest", "friend_limit_reached"
+    )["found"]
+    assert not cv_module._find_element_by_name(
+        without_close, "BattleResultFriendRequest", "friend_limit_close"
+    )["found"]
+    without_limit = image.copy()
+    without_limit[464:551, 768:1152] = 0
+    assert not cv_module._find_element_by_name(
+        without_limit, "BattleResultFriendRequest", "friend_limit_reached"
+    )["found"]
+    assert cv_module._find_element_by_name(
+        without_limit, "BattleResultFriendRequest", "friend_limit_close"
+    )["found"]
+
+
 @pytest.mark.parametrize("size", ((2560, 1440), (1920, 1080)))
 def test_detect_rank_up_quest_page_at_supported_sizes(size):
     _load_rank_up_quest_assets()
@@ -172,6 +239,38 @@ def test_find_rank_up_quest_rows_keeps_dark_rows_but_disables_them(size):
     assert all(row["meanLuma"] < 92 for row in result["rows"])
 
 
+@pytest.mark.parametrize("width_scales", [(1.0,), (0.8, 1.0, 1.2)])
+@pytest.mark.parametrize("alignment,expected_x", [(None, 0.55), ("center", 0.55), ("left", 0.62)])
+def test_rank_up_anchor_pair_alignment_is_independent_of_width_scales(
+    monkeypatch, width_scales, alignment, expected_x,
+):
+    from mash_cv import cv as cv_module
+
+    row_config = {"anchorWidthScales": width_scales}
+    if alignment is not None:
+        row_config["anchorPairAlignment"] = alignment
+    mash_cv._set_config({"screens": {"RankUpQuest": {"rowDetection": row_config}}})
+    image = _make_bgr_image(2560, 1440, bgr=(160, 160, 160))
+    # One title shares the cost label's left edge; the other shares its center.
+    rank_anchors = [
+        {"x": 0.62, "y": 0.30, "w": 0.18, "h": 0.04, "score": 0.9},
+        {"x": 0.55, "y": 0.30, "w": 0.18, "h": 0.04, "score": 0.9},
+    ]
+    cost_anchors = [
+        {"x": 0.62, "y": 0.368, "w": 0.04, "h": 0.03, "score": 0.9},
+    ]
+
+    def fake_matches(_image, key, _region, _threshold, **_options):
+        return rank_anchors if key == cv_module.RANK_UP_QUEST_ROW_TEMPLATE else cost_anchors
+
+    monkeypatch.setattr(cv_module, "_find_all_template_matches", fake_matches)
+    rows = cv_module._find_rank_up_quest_rows(image)["rows"]
+
+    assert len(rows) == 1
+    assert rows[0]["actionable"] is True
+    assert rows[0]["rankUpAnchor"]["x"] == pytest.approx(expected_x)
+
+
 def test_find_rank_up_quest_rows_does_not_pair_anchors_from_other_rows(monkeypatch):
     from mash_cv import cv as cv_module
 
@@ -183,7 +282,7 @@ def test_find_rank_up_quest_rows_does_not_pair_anchors_from_other_rows(monkeypat
         {"x": 0.62, "y": 0.40, "w": 0.04, "h": 0.03, "score": 0.9},
     ]
 
-    def fake_matches(_image, key, _region, _threshold):
+    def fake_matches(_image, key, _region, _threshold, **_options):
         if key == cv_module.RANK_UP_QUEST_ROW_TEMPLATE:
             return rank_anchors
         return cost_anchors
@@ -206,7 +305,7 @@ def test_find_rank_up_quest_rows_drops_top_and_bottom_clipped_rows(monkeypatch):
         {"x": 0.62, "y": 0.90, "w": 0.04, "h": 0.03, "score": 0.9},
     ]
 
-    def fake_matches(_image, key, _region, _threshold):
+    def fake_matches(_image, key, _region, _threshold, **_options):
         return [] if key == cv_module.RANK_UP_QUEST_ROW_TEMPLATE else cost_anchors
 
     monkeypatch.setattr(cv_module, "_find_all_template_matches", fake_matches)
@@ -900,6 +999,59 @@ class TestDetectScreen:
         }
         assert expected_keyword in read["servantCoinKeywords"]
         assert read["servantNameField"] == expected_name_field
+
+    @pytest.mark.parametrize("expected_level", [1, 10, 11])
+    @pytest.mark.parametrize("width", [1920, 2560])
+    def test_bond_level_reader_distinguishes_repeated_digits_in_real_captures(
+        self, monkeypatch, expected_level, width
+    ):
+        resources = Path(__file__).resolve().parents[3] / "src-tauri/resources/servers/cn"
+        mash_cv._load_templates(str(resources / "templates"))
+        mash_cv._load_config(str(resources / "cv.json"))
+        screenshot = Path(__file__).with_name("test_data") / "screenshots" / (
+            f"battle_result_bond_level_up_cn_level_{expected_level}.jpg"
+        )
+        image = cv2.imread(str(screenshot))
+        assert image is not None
+        if image.shape[1] != width:
+            image = cv2.resize(image, (width, width * 9 // 16), interpolation=cv2.INTER_CUBIC)
+        monkeypatch.setattr(
+            mash_cv.cv, "_ocr_region", lambda _img, _region: {"fragments": [], "fullText": ""}
+        )
+
+        detected = mash_cv._detect_screen(
+            image, ["Battle", "BattleResultBond", "BattleResultBondLevelUp"]
+        )
+        result = mash_cv._read_bond_level_up(image, debug=True)
+
+        assert detected["screen"] == "BattleResultBondLevelUp"
+        assert result["ok"] is True, result.get("diagnostics")
+        assert result["bondLevelAfter"] == expected_level, result.get("diagnostics")
+        assert result["confidence"]["bondLevelAfter"] >= 0.85
+
+    @pytest.mark.parametrize("server", ["cn", "jp"])
+    @pytest.mark.parametrize("level", [1, 9, 10, 11, 12, 13, 14, 15])
+    @pytest.mark.parametrize("width", [1920, 2560])
+    def test_bond_level_digits_preserve_one_and_two_digit_levels(self, server, level, width):
+        resources = Path(__file__).resolve().parents[3] / "src-tauri/resources/servers" / server
+        mash_cv._load_templates(str(resources / "templates"))
+        image = _make_bgr_image(1920, 1080)
+        region = {"x": 0.84, "y": 0.40, "w": 0.073, "h": 0.13}
+        x = round(region["x"] * 1920) + 5
+        y = round(region["y"] * 1080) + 10
+        for digit in str(level):
+            template = mash_cv._get_template(f"digit/digit_{digit}")
+            glyph = cv2.resize(template, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+            h, w = glyph.shape[:2]
+            image[y:y + h, x:x + w] = cv2.cvtColor(glyph, cv2.COLOR_GRAY2BGR)
+            x += w + 8
+        if width != 1920:
+            image = cv2.resize(image, (width, width * 9 // 16), interpolation=cv2.INTER_CUBIC)
+
+        result = mash_cv.cv._read_bond_level_after(image, region, debug=True)
+
+        assert result["found"] is True, result.get("diagnostics")
+        assert result["value"] == level, result.get("diagnostics")
 
     @pytest.mark.parametrize(
         ("server", "screenshot_rel", "expected_level", "expected_name"),
@@ -2098,6 +2250,17 @@ _PROD_CN_TEMPLATES_DIR = os.path.normpath(
         "src-tauri", "resources", "servers", "cn", "templates",
     )
 )
+
+def _load_cn_support_templates():
+    from mash_cv import cv
+
+    cv._load_templates(
+        os.path.join(_REPO_ROOT, "src-tauri/resources/servers/shared/templates"),
+        key_prefix="shared",
+    )
+    cv._load_templates(_PROD_CN_TEMPLATES_DIR, append=True)
+
+
 # Per-servant face/portrait/CE assets. Used by the command-card identifier
 # tests to drive real face matching against checked-in `card_servant_*.png`
 # templates instead of synthetic patches.
@@ -2234,10 +2397,6 @@ class TestReadBattleScene:
         result = mash_cv._read_battle_scene(img, BATTLE_SCENE_REGION, debug=True)
         assert result["scene"] == 3, result
         assert result["total"] == 3, result
-        diag = result["diagnostics"]
-        assert [match["value"] for match in diag["kept"]] == [1, 3, 3]
-        assert diag["trimmedLeft"] == 1
-        assert diag["failReason"] is None
 
     def test_np_selection_preserves_visible_battle_counter(self):
         # The NP selection screen still shows BATTLE 1/2 in the HUD.
@@ -2306,22 +2465,7 @@ class TestReadBattleScene:
         reason="CN production templates dir not available",
     )
     def test_cn_battle_scene_reads_two_of_three(self):
-        """CN regression: the BATTLE strip on the CN client uses ``战斗场次
-        m/n`` instead of ``BATTLE m/n``. Two failure modes that motivated
-        the score-margin filter:
-
-        1. The CN font is rendered slightly differently from JP, so the
-           shipped JP-derived ``digit_2`` / ``digit_3`` templates only
-           scored 0.76 / 0.77 against the CN HUD — below the 0.80
-           absolute threshold. We re-cropped both from this fixture so
-           the bundled CN templates are now CN-native.
-        2. A faint vertical seam between the ``战斗场次`` label and the
-           ``m/n`` text accidentally matches the narrow ``digit_1``
-           template at ~0.89, producing an extra leading "1" that turns
-           ``2/3`` into ``12/3``. The score-margin filter
-           (``BATTLE_DIGIT_SCORE_MARGIN``) drops this artefact whenever
-           the real digits match noticeably better.
-        """
+        """The vertical seam next to the CN label must not turn ``2/3`` into ``12/3``."""
         mash_cv.templates.clear()
         mash_cv._load_templates(_PROD_CN_TEMPLATES_DIR)
         img = cv2.imread(
@@ -2329,19 +2473,40 @@ class TestReadBattleScene:
         )
         assert img is not None, "battle_scene_cn.png fixture missing"
 
-        result = mash_cv._read_battle_scene(img, BATTLE_SCENE_REGION, debug=True)
-        assert result["scene"] == 2, result
-        assert result["total"] == 3, result
-        diag = result["diagnostics"]
-        assert diag["failReason"] is None
-        # Best two real-digit scores should both be near-perfect after the
-        # CN-native template re-crop.
-        kept_scores = sorted((k["score"] for k in diag["kept"]), reverse=True)
-        assert kept_scores[0] > 0.95
-        assert kept_scores[1] > 0.95
-        # Score floor must sit above the label-seam digit_1 artefact
-        # (observed at ~0.89 in this fixture) so the artefact is dropped.
-        assert diag["scoreFloor"] > 0.89
+        assert mash_cv._read_battle_scene(img, BATTLE_SCENE_REGION) == {
+            "scene": 2,
+            "total": 3,
+        }
+
+    def test_battle_scene_uses_fixed_pixel_band_at_1080p(self):
+        from mash_cv import cv
+
+        # The left digit ends at x=1350, one pixel past the anchor-relative band.
+        digits = [(56, 1, 0.9, 19, 27, 24), (100, 3, 0.9, 19, 27, 24)]
+        result = cv._partition_battle_scene_digits(
+            digits, label_x=1180, label_width=95, image_size=(1920, 1080)
+        )
+
+        assert result == (digits, 1)
+
+    @pytest.mark.parametrize(
+        ("width", "offset"),
+        [(1920, 0), (1920, 12), (1952, 0), (1952, 12), (2240, 0), (2304, 0), (2560, 0)],
+    )
+    def test_cn_battle_scene_reads_one_of_three_with_an_extra_digit_near_the_label(self, width, offset):
+        mash_cv._load_templates(_PROD_CN_TEMPLATES_DIR)
+        img = cv2.imread(os.path.join(_TEST_SCREENSHOTS_DIR, "battle_np_gauge_cn_120_60_90.jpg"))
+        assert img is not None
+        if width != img.shape[1]:
+            height = round(img.shape[0] * width / img.shape[1])
+            img = cv2.resize(img, (width, height), interpolation=cv2.INTER_CUBIC)
+        if offset:
+            img[:, offset:] = img[:, :-offset].copy()
+
+        assert mash_cv._read_battle_scene(img, BATTLE_SCENE_REGION) == {
+            "scene": 1,
+            "total": 3,
+        }
 
     @pytest.mark.skipif(
         not os.path.isdir(_PROD_CN_TEMPLATES_DIR),
@@ -2367,6 +2532,29 @@ class TestReadBattleScene:
         assert _cv_module._read_battle_scene(img, BATTLE_SCENE_REGION) == {
             "scene": 2,
             "total": 3,
+        }
+
+    def test_cn_battle_scene_reads_two_of_two_against_bright_background(self, monkeypatch):
+        from mash_cv import cv
+
+        def unexpected_model():
+            pytest.fail("template recognition should read both digits directly")
+
+        monkeypatch.setattr(cv, "get_digit_classifier", unexpected_model)
+
+        mash_cv._load_templates(_PROD_CN_TEMPLATES_DIR)
+        hud = cv2.imread(os.path.join(
+            _TEST_SCREENSHOTS_DIR, "battle_scene_cn_two_of_two_moon.png",
+        ))
+        assert hud is not None
+        frame = _make_bgr_image(1920, 1080)
+        x = int(BATTLE_SCENE_REGION["x"] * frame.shape[1])
+        height, width = hud.shape[:2]
+        frame[:height, x:x + width] = hud
+
+        assert mash_cv._read_battle_scene(frame, BATTLE_SCENE_REGION) == {
+            "scene": 2,
+            "total": 2,
         }
 
 
@@ -3377,10 +3565,26 @@ class TestFindNoblePhantasms:
         monkeypatch.setattr(
             _cv_module,
             "_best_crit_digit_in_region",
-            lambda _img, _region, _refs: (2, 0.23),
+            lambda _img, _region, _refs, **_kwargs: (2, 0.23),
         )
 
         assert _cv_module._np_gauge_hundreds_slot_visible(img, hundreds) is True
+
+    @pytest.mark.parametrize("width", (1920, 2560))
+    def test_fixed_hundreds_slot_reads_200_in_dimmed_gauge(self, width):
+        from mash_cv import cv as _cv_module
+
+        screenshot = os.path.join(
+            _TEST_SCREENSHOTS_DIR, "battle_np_gauge_cn_dimmed_6_11_200.png"
+        )
+        img = cv2.imread(screenshot)
+        assert img is not None
+        if width != img.shape[1]:
+            img = cv2.resize(img, (width, width * 9 // 16), interpolation=cv2.INTER_CUBIC)
+        _cv_module._load_templates(_PROD_CN_TEMPLATES_DIR)
+
+        result = _cv_module._find_noble_phantasms(img, list(_cv_module.DEFAULT_NP_CARD_SLOTS))
+        assert [slot["gaugeHundredsVisible"] for slot in result["slots"]] == [False, False, True]
 
     @pytest.mark.parametrize(
         ("filename", "expected_counts"),
@@ -3494,14 +3698,74 @@ def test_support_np_level_parser_rejects_non_level_digits():
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
+        ("鎮第七聖典・断罪死Ly３", 3),
+        ("覲　図叫え立てよ、我が憤怒Ｌy1Ａ", 1),
+        ("すでに過ぎし人理の終ＬＶ,4", 4),
+        ("絶技・八岐怒濤 L y, 5", 5),
+        ("第七聖典・断罪死 Ly10", None),
+        ("サーヴァント LV,120", None),
+        ("サーヴァント Lv.100/100", None),
+        ("第七聖典・断罪死 5", None),
+        ("友情点 +25", None),
+    ],
+)
+def test_support_np_level_parser_handles_observed_jp_ocr_errors(text, expected):
+    from mash_cv.cv import _support_parse_np_level_text
+
+    assert _support_parse_np_level_text(text) == expected
+
+
+@pytest.mark.parametrize("size", [(2560, 1440), (1920, 1080)])
+def test_support_np_levels_from_jp_screenshot_with_misread_lv(size):
+    import mash_cv.cv as cv
+
+    cv._load_templates(
+        os.path.join(_REPO_ROOT, "src-tauri/resources/servers/shared/templates"),
+        key_prefix="shared",
+    )
+    cv._load_templates(_PROD_TEMPLATES_DIR, append=True)
+    img = cv2.imread(os.path.join(
+        _TEST_SCREENSHOTS_DIR, "support_score_grand_jp_31_16_0_16.png"
+    ))
+    assert img is not None
+    img = cv2.resize(img, size, interpolation=cv2.INTER_AREA)
+
+    result = cv._find_supports(
+        img,
+        cv.SUPPORT_LIST_REGION,
+        "",
+        [],
+        cv.SUPPORT_NAME_THRESHOLD,
+        cv.SUPPORT_NP_THRESHOLD,
+        cv.SUPPORT_ROW_PAIR_DY,
+        True,
+        match_any_servant=True,
+    )
+
+    assert len(result["supports"]) >= 2
+    assert [row["npLevel"] for row in result["supports"][:2]] == [3, 5]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
         ("Lv.100/100", 100),
         ("Ｌｖ．９２／９２", 92),
         ("L. 90/90", 90),
         ("等级120/120", 120),
+        ("Lv.120/120", 120),
+        ("尊级120/120", 120),
+        ("级120/120", 120),
+        ("尊级１１９／１２０", 119),
+        ("尊级120/120级", 120),
         ("120/120", 120),
         ("120", 120),
         (" 92 ", 92),
         ("121", None),
+        ("121/121", None),
+        ("2120/120", None),
+        ("120/1200", None),
+        ("0/120", None),
         ("友情点25", None),
         ("Lv.121/121", None),
     ],
@@ -3525,6 +3789,31 @@ def test_support_detail_extracts_servant_level_above_portrait():
         image,
         {"x": 0.177, "y": 0.66875, "w": 0.466, "h": 0.0833333333},
     ) == 92
+
+
+@pytest.mark.parametrize("size", [(2560, 1440), (1920, 1080)])
+def test_support_servant_level_from_cn_grand_screenshot_with_misread_prefix(size):
+    import mash_cv.cv as cv
+
+    cv._set_server("CN")
+    _load_cn_support_templates()
+    image = cv2.imread(os.path.join(_TEST_SCREENSHOTS_DIR, "grand_support_bond.png"))
+    assert image is not None
+    image = cv2.resize(image, size, interpolation=cv2.INTER_AREA)
+
+    result = cv._find_supports(
+        image,
+        cv.SUPPORT_LIST_REGION,
+        "宫本伊织",
+        [],
+        cv.SUPPORT_NAME_THRESHOLD,
+        cv.SUPPORT_NP_THRESHOLD,
+        cv.SUPPORT_ROW_PAIR_DY,
+        include_support_details=True,
+    )
+
+    assert len(result["supports"]) == 1
+    assert result["supports"][0]["servantLevel"] == 120
 
 
 def test_support_skill_details_distinguish_owned_and_append_panels(monkeypatch):
@@ -3615,8 +3904,6 @@ def test_find_supports_uses_anchor_row_recognition_without_full_detector(monkeyp
 
         def text_recognizer(self, crops):
             assert len(crops) == 3
-            assert crops[1].shape == (55, 343, 3)
-            assert crops[2].shape == (60, 368, 3)
             return [
                 ("Lv.100/100", 0.99),
                 ("阿尔托莉雅·Caster", 0.98),
@@ -3624,6 +3911,7 @@ def test_find_supports_uses_anchor_row_recognition_without_full_detector(monkeyp
             ], None
 
     img = np.zeros((1000, 1000, 3), dtype=np.uint8)
+    img[281:397, 270:640] = (170, 140, 110)
     anchors = [{"x": 0.85, "y": 0.20, "w": 0.07, "h": 0.06}]
     ocr = FakeOcr()
     monkeypatch.setattr(cv, "_get_ocr", lambda: ocr)
@@ -3651,17 +3939,91 @@ def test_find_supports_uses_anchor_row_recognition_without_full_detector(monkeyp
     assert result["diagnostics"]["fragmentCount"] == 3
 
 
-def test_support_text_regions_keep_name_edge_and_include_np_level_tail():
+@pytest.mark.parametrize("size", [(1920, 1080), (2560, 1440)])
+def test_find_supports_reads_grand_rows_with_and_without_friend_message(size, monkeypatch):
     import mash_cv.cv as cv
 
-    assert cv.SUPPORT_ROW_NAME_REGION_X == pytest.approx(0.272)
-    assert cv.SUPPORT_ROW_NAME_REGION_X + cv.SUPPORT_ROW_NAME_REGION_W == pytest.approx(
-        0.615
+    cv._set_server("CN")
+    _load_cn_support_templates()
+    panels = cv2.imread(os.path.join(_SUPPORT_FIXTURES_DIR, "cn_grand_text_panels.png"))
+    assert panels is not None
+    image = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    image[479:1005, 522:1772] = panels
+    image = cv2.resize(image, size, interpolation=cv2.INTER_LINEAR)
+
+    def unexpected_fallback(_ocr, _crop):
+        pytest.fail("the two visible panels should both use the fast OCR path")
+
+    monkeypatch.setattr(cv, "_support_full_list_ocr", unexpected_fallback)
+    for name, np_level in (("雨之魔女梣", 5), ("救世主梣", 1)):
+        result = cv._find_supports(
+            image,
+            cv.SUPPORT_LIST_REGION,
+            name,
+            ["圣剑遥远梦之遗痕"],
+            cv.SUPPORT_NAME_THRESHOLD,
+            cv.SUPPORT_NP_THRESHOLD,
+            cv.SUPPORT_ROW_PAIR_DY,
+            require_np_match=True,
+        )
+        assert len(result["supports"]) == 1, result["diagnostics"]
+        row = result["supports"][0]
+        assert cv._normalize_support_name_text(row["nameText"]) == name
+        assert row["npText"].endswith(f"圣剑遥远梦之遗痕等级{np_level}")
+        assert row["scoreAnchor"] is not None
+
+
+@pytest.mark.parametrize(
+    ("server", "shift", "name", "np_name"),
+    [
+        ("CN", 210, "雨之魔女梣", "圣剑遥远梦之遗痕"),
+        ("JP", 225, "教えて！シエル先生", "第七聖典"),
+    ],
+)
+def test_find_supports_keeps_fast_ocr_with_bottom_row_cut_off(
+    server, shift, name, np_name, monkeypatch
+):
+    import mash_cv.cv as cv
+
+    cv._set_server(server)
+    servers = Path(_REPO_ROOT) / "src-tauri/resources/servers"
+    cv._load_templates(str(servers / "shared/templates"), key_prefix="shared")
+    cv._load_templates(str(servers / server.lower() / "templates"), append=True)
+    if server == "CN":
+        panels = cv2.imread(os.path.join(_SUPPORT_FIXTURES_DIR, "cn_grand_text_panels.png"))
+        assert panels is not None
+        image = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        image[479:1005, 522:1772] = panels
+    else:
+        image = cv2.imread(
+            os.path.join(_TEST_SCREENSHOTS_DIR, "support_score_grand_jp_9_15_5_8.png")
+        )
+        assert image is not None
+        image = cv2.resize(image, (1920, 1080), interpolation=cv2.INTER_AREA)
+    scrolled = np.zeros_like(image)
+    scrolled[shift:] = image[:-shift]
+
+    def unexpected_fallback(_ocr, _crop):
+        pytest.fail("the complete upper row should use the fast OCR path")
+
+    monkeypatch.setattr(cv, "_support_full_list_ocr", unexpected_fallback)
+    result = cv._find_supports(
+        scrolled,
+        cv.SUPPORT_LIST_REGION,
+        name,
+        [np_name],
+        cv.SUPPORT_NAME_THRESHOLD,
+        cv.SUPPORT_NP_THRESHOLD,
+        cv.SUPPORT_ROW_PAIR_DY,
+        require_np_match=True,
     )
-    assert cv.SUPPORT_ROW_NP_REGION_X == pytest.approx(0.272)
-    assert cv.SUPPORT_ROW_NP_REGION_X + cv.SUPPORT_ROW_NP_REGION_W == pytest.approx(
-        0.640
-    )
+    anchors = result["diagnostics"]["confirmButtonAnchors"]
+    assert len(anchors) == 2 and anchors[-1]["y"] > 0.9
+    assert len(result["supports"]) == 1, result["diagnostics"]
+    row = result["supports"][0]
+    assert row["nameMatchedName"] == name
+    assert row["npMatchedName"] == np_name
+    assert row["scoreAnchor"]["y"] == anchors[0]["y"]
 
 
 def test_support_text_right_trim_removes_blank_tail_but_keeps_final_glyph_padding():
@@ -3687,12 +4049,14 @@ def test_support_text_right_trim_keeps_uncertain_or_full_width_content():
     assert cv._support_trim_text_right(long_text).shape == long_text.shape
 
 
-def test_find_supports_retries_full_list_ocr_when_enabled_after_anchor_miss(monkeypatch):
+@pytest.mark.parametrize("panel_visible", [True, False])
+def test_find_supports_falls_back_to_full_list_ocr_after_anchor_miss(monkeypatch, panel_visible):
     import mash_cv.cv as cv
 
     class FakeOcr:
         def __init__(self):
             self.full_list_calls = 0
+            self.recognizer_calls = 0
 
         def __call__(self, _crop):
             self.full_list_calls += 1
@@ -3705,11 +4069,22 @@ def test_find_supports_retries_full_list_ocr_when_enabled_after_anchor_miss(monk
             )
 
         def text_recognizer(self, _crops):
+            self.recognizer_calls += 1
             return [("unrelated", 0.98), ("still unrelated", 0.97)], None
 
     ocr = FakeOcr()
     img = np.zeros((1000, 1000, 3), dtype=np.uint8)
+    if panel_visible:
+        img[281:397, 270:640] = (170, 140, 110)
     anchors = [{"x": 0.85, "y": 0.20, "w": 0.07, "h": 0.06}]
+    panel_probes = []
+    probe_panel = cv._support_text_panel_position
+
+    def count_panel_probe(image, anchor_y):
+        panel_probes.append(anchor_y)
+        return probe_panel(image, anchor_y)
+
+    monkeypatch.setattr(cv, "_support_text_panel_position", count_panel_probe)
     monkeypatch.setattr(cv, "_get_ocr", lambda: ocr)
     monkeypatch.setattr(
         cv, "_support_find_confirm_button_anchors", lambda _img: anchors
@@ -3728,11 +4103,13 @@ def test_find_supports_retries_full_list_ocr_when_enabled_after_anchor_miss(monk
         0.7,
         0.7,
         0.2,
-        support_full_list_ocr_fallback=True,
+        support_full_list_ocr_fallback=panel_visible,
     )
 
     assert len(result["supports"]) == 1
     assert ocr.full_list_calls == 1
+    assert ocr.recognizer_calls == int(panel_visible)
+    assert panel_probes == [anchors[0]["y"]]
 
 
 def test_find_supports_name_only_fallback_uses_overwrite_name_alias(monkeypatch):
@@ -3860,7 +4237,7 @@ def test_support_skill_details_from_habetrot_screenshot(monkeypatch):
     import mash_cv.cv as cv
 
     cv._set_server("CN")
-    cv._load_templates(_PROD_CN_TEMPLATES_DIR)
+    _load_cn_support_templates()
 
     try:
         img = cv2.imread(os.path.join(_SUPPORT_FIXTURES_DIR, "error_2_no_skill.png"))
@@ -3909,9 +4286,8 @@ def test_support_skill_details_from_habetrot_screenshot(monkeypatch):
 def test_support_skill_details_use_dedicated_digit_templates_for_non_ten_levels():
     import mash_cv.cv as cv
 
-    root = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
     cv._set_server("CN")
-    cv._load_templates(os.path.join(root, "src-tauri/resources/servers/cn/templates"))
+    _load_cn_support_templates()
     img = cv2.imread(os.path.join(_SUPPORT_FIXTURES_DIR, "debug_2-10-1.png"))
     assert img is not None
 
@@ -3941,9 +4317,8 @@ def test_support_skill_details_use_dedicated_digit_templates_for_non_ten_levels(
 def test_support_skill_details_do_not_treat_six_as_ten():
     import mash_cv.cv as cv
 
-    root = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
     cv._set_server("CN")
-    cv._load_templates(os.path.join(root, "src-tauri/resources/servers/cn/templates"))
+    _load_cn_support_templates()
     img = cv2.imread(os.path.join(_SUPPORT_FIXTURES_DIR, "debug_3.png"))
     assert img is not None
 
@@ -3970,9 +4345,8 @@ def test_support_skill_details_do_not_treat_six_as_ten():
 def test_support_skill_details_read_wide_slot_ten():
     import mash_cv.cv as cv
 
-    root = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
     cv._set_server("CN")
-    cv._load_templates(os.path.join(root, "src-tauri/resources/servers/cn/templates"))
+    _load_cn_support_templates()
     img = cv2.imread(os.path.join(_SUPPORT_FIXTURES_DIR, "error_6_10_1.png"))
     assert img is not None
 
@@ -3998,9 +4372,8 @@ def test_support_skill_details_read_wide_slot_ten():
 def test_support_skill_details_use_full_row_for_name_only_fallback():
     import mash_cv.cv as cv
 
-    root = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
     cv._set_server("CN")
-    cv._load_templates(os.path.join(root, "src-tauri/resources/servers/cn/templates"))
+    _load_cn_support_templates()
     img = cv2.imread(os.path.join(_SUPPORT_FIXTURES_DIR, "error_10_10_1.png"))
     assert img is not None
 
@@ -4027,9 +4400,8 @@ def test_support_skill_details_use_full_row_for_name_only_fallback():
 def test_support_skill_details_classifies_short_owned_panel():
     import mash_cv.cv as cv
 
-    root = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
     cv._set_server("CN")
-    cv._load_templates(os.path.join(root, "src-tauri/resources/servers/cn/templates"))
+    _load_cn_support_templates()
     img = cv2.imread(os.path.join(_SUPPORT_FIXTURES_DIR, "error_2_no_skill.png"))
     assert img is not None
 
@@ -4064,9 +4436,8 @@ def test_support_skill_details_owned_three_skills_from_score_anchor():
     """
     import mash_cv.cv as cv
 
-    root = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
     cv._set_server("CN")
-    cv._load_templates(os.path.join(root, "src-tauri/resources/servers/cn/templates"))
+    _load_cn_support_templates()
     img = cv2.imread(os.path.join(_SUPPORT_FIXTURES_DIR, "debug_1_skill_5_10_4.png"))
     assert img is not None
 
@@ -4101,9 +4472,8 @@ def test_support_skill_details_append_five_skills_from_score_anchor():
     """
     import mash_cv.cv as cv
 
-    root = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
     cv._set_server("CN")
-    cv._load_templates(os.path.join(root, "src-tauri/resources/servers/cn/templates"))
+    _load_cn_support_templates()
     img = cv2.imread(os.path.join(_SUPPORT_FIXTURES_DIR, "debug_2_append_5_skill.png"))
     assert img is not None
 
@@ -4195,7 +4565,7 @@ def test_support_scores_read_concrete_cn_values(fixture, expected):
     import mash_cv.cv as cv
 
     cv._set_server("CN")
-    cv._load_templates(_PROD_CN_TEMPLATES_DIR)
+    _load_cn_support_templates()
     try:
         img = cv2.imread(os.path.join(_TEST_SCREENSHOTS_DIR, fixture))
         assert img is not None, fixture
@@ -4254,7 +4624,7 @@ def test_support_scores_read_both_grand_values_at_native_and_1080p(
 def test_support_find_confirm_button_anchors_prefers_cn_template():
     import mash_cv.cv as cv
 
-    cv._load_templates(_PROD_CN_TEMPLATES_DIR)
+    _load_cn_support_templates()
     tmpl = cv._get_template(cv.SUPPORT_CONFIRM_BUTTON_TEMPLATE)
     assert tmpl is not None
 
@@ -4281,7 +4651,7 @@ def test_find_supports_diagnostics_include_confirm_button_anchors(monkeypatch):
     """
     import mash_cv.cv as cv
 
-    cv._load_templates(_PROD_CN_TEMPLATES_DIR)
+    _load_cn_support_templates()
     tmpl = cv._get_template(cv.SUPPORT_CONFIRM_BUTTON_TEMPLATE)
     assert tmpl is not None
 
@@ -4317,7 +4687,7 @@ def test_find_supports_diagnostics_include_confirm_button_anchors(monkeypatch):
 def test_find_supports_confirm_button_anchors_empty_when_no_buttons(monkeypatch):
     import mash_cv.cv as cv
 
-    cv._load_templates(_PROD_CN_TEMPLATES_DIR)
+    _load_cn_support_templates()
     img = np.full((1440, 2560, 3), 96, dtype=np.uint8)
 
     monkeypatch.setattr(cv, "_get_ocr", lambda: None)
@@ -4335,62 +4705,13 @@ def test_find_supports_confirm_button_anchors_empty_when_no_buttons(monkeypatch)
     assert result["diagnostics"]["confirmButtonAnchors"] == []
 
 
-def test_grand_badge_scores_fail_when_required_variants_are_missing(monkeypatch):
+def test_grand_badge_scores_fail_when_required_icon_is_missing(monkeypatch):
     from mash_cv import cv
     monkeypatch.setattr(cv, "templates", {})
     img = np.full((1440, 2560, 3), 96, dtype=np.uint8)
     anchors = [{"x": 0.85, "y": 0.43, "w": 0.07, "h": 0.06}]
-    with pytest.raises(TemplateLoadError, match="grand_servant"):
+    with pytest.raises(TemplateLoadError, match="icon_grand_craft_essence"):
         cv._support_grand_badge_scores_per_anchor(img, anchors)
-
-
-@pytest.mark.skipif(
-    not os.path.isdir(_PROD_CN_TEMPLATES_DIR),
-    reason="CN production templates dir not available",
-)
-def test_grand_badge_scores_takes_max_across_template_variants():
-    """Multiple ribbon templates ship for visual variants of the
-    badge (plain text and the bright gold-with-flourish version
-    that decorates highlighted Grand rows). The probe must take
-    the per-anchor *max* across all loaded variants — a row that
-    matches *either* art style should flip to a hit. The bright
-    variant scores noticeably higher on captures where the row's
-    avatar uses the highlighted art, and dropping its contribution
-    would push borderline matches under the 0.65 threshold."""
-    import mash_cv.cv as cv
-
-    fixture = os.path.join(_TEST_SCREENSHOTS_DIR, "grand_support_bond.png")
-    if not os.path.isfile(fixture):
-        pytest.skip("grand_support_bond.png fixture not available")
-
-    cv._load_templates(_PROD_CN_TEMPLATES_DIR)
-    img = cv2.imread(fixture, cv2.IMREAD_COLOR)
-    anchors = cv._support_find_confirm_button_anchors(img)
-    assert len(anchors) >= 2, anchors
-
-    full_scores = cv._support_grand_badge_scores_per_anchor(img, anchors)
-    assert full_scores is not None and all(s is not None for s in full_scores)
-
-    # Drop variants one at a time and confirm the multi-variant
-    # result is at least as high as either single-variant subset —
-    # i.e. the function genuinely keeps the best variant per row,
-    # not a fixed first/last entry.
-    for keep in cv.SUPPORT_GRAND_BADGE_TEMPLATES:
-        single = {keep: cv.templates[keep]}
-        original = dict(cv.templates)
-        try:
-            cv.templates.clear()
-            cv.templates.update(single)
-            single_scores = cv._support_grand_badge_scores_per_anchor(
-                img, anchors
-            )
-        finally:
-            cv.templates.clear()
-            cv.templates.update(original)
-        assert single_scores is not None
-        for full, sub in zip(full_scores, single_scores):
-            assert full is not None and sub is not None
-            assert full >= sub - 1e-6, (keep, full, sub)
 
 
 def test_grand_badge_scores_empty_when_no_anchors():
@@ -4399,7 +4720,7 @@ def test_grand_badge_scores_empty_when_no_anchors():
     records a "section exhausted" miss for this poll."""
     import mash_cv.cv as cv
 
-    cv._load_templates(_PROD_CN_TEMPLATES_DIR)
+    _load_cn_support_templates()
     img = np.full((1440, 2560, 3), 96, dtype=np.uint8)
     scores = cv._support_grand_badge_scores_per_anchor(img, [])
     assert scores == []
@@ -4422,7 +4743,7 @@ def test_grand_badge_scores_hit_on_real_grand_support_capture():
     if not os.path.isfile(fixture):
         pytest.skip("grand_support_bond.png fixture not available")
 
-    cv._load_templates(_PROD_CN_TEMPLATES_DIR)
+    _load_cn_support_templates()
     img = cv2.imread(fixture, cv2.IMREAD_COLOR)
     anchors = cv._support_find_confirm_button_anchors(img)
     assert len(anchors) >= 2, anchors
@@ -4432,7 +4753,7 @@ def test_grand_badge_scores_hit_on_real_grand_support_capture():
         s is not None and s >= cv.SUPPORT_GRAND_BADGE_MATCH_THRESHOLD
         for s in scores
     ]
-    assert any(hits), scores
+    assert all(hits), scores
     assert cv._support_grand_section_visible_from_scores(scores) is True
 
 
@@ -4441,22 +4762,14 @@ def test_grand_badge_scores_hit_on_real_grand_support_capture():
     reason="CN production templates dir not available",
 )
 def test_grand_badge_scores_hit_on_1920x1080_downscale():
-    """Regression: the ribbon template (314×28 px, extracted from a
-    2560×1440 source) is wider than the per-anchor ROI on a 1920×1080
-    capture (the resolution scrcpy negotiates on most BlueStacks /
-    Pixel devices). Before the resize fix, every anchor's ROI was
-    tripped by the "ROI too small" guard and the function returned
-    ``False`` even when a Grand row was clearly visible — operators
-    saw 冠 ✗ over a perfectly aligned overlay box. Pin the
-    1920×1080-aware behaviour so a regression on the rescale path
-    fails this test before it reaches a live device."""
+    """Scale the reference icon to the 1920×1080 frame before matching."""
     import mash_cv.cv as cv
 
     fixture = os.path.join(_TEST_SCREENSHOTS_DIR, "grand_support_bond.png")
     if not os.path.isfile(fixture):
         pytest.skip("grand_support_bond.png fixture not available")
 
-    cv._load_templates(_PROD_CN_TEMPLATES_DIR)
+    _load_cn_support_templates()
     src = cv2.imread(fixture, cv2.IMREAD_COLOR)
     downscaled = cv2.resize(src, (1920, 1080), interpolation=cv2.INTER_AREA)
     anchors = cv._support_find_confirm_button_anchors(downscaled)
@@ -4473,7 +4786,7 @@ def test_grand_badge_scores_hit_on_1920x1080_downscale():
 def test_grand_badge_scores_miss_on_ordinary_support_capture():
     """And the negative case: a regular non-Grand support-select page
     must NOT clear the per-anchor threshold. Every per-anchor score
-    on this fixture sits well under 0.65; the aggregator must report
+    on this fixture sits well under 0.80; the aggregator must report
     ``False`` so the operator's overlay shows ✗ on every row."""
     import mash_cv.cv as cv
 
@@ -4481,7 +4794,7 @@ def test_grand_badge_scores_miss_on_ordinary_support_capture():
     if not os.path.isfile(fixture):
         pytest.skip("support_select.png fixture not available")
 
-    cv._load_templates(_PROD_CN_TEMPLATES_DIR)
+    _load_cn_support_templates()
     img = cv2.imread(fixture, cv2.IMREAD_COLOR)
     anchors = cv._support_find_confirm_button_anchors(img)
     scores = cv._support_grand_badge_scores_per_anchor(img, anchors)
@@ -4498,7 +4811,7 @@ def test_grand_badge_scores_miss_on_ordinary_support_capture():
 )
 def test_find_supports_surfaces_grand_section_diagnostics(monkeypatch):
     """`_find_supports` must publish both ``isGrandSectionVisible``
-    (the runner's aggregate signal) and ``grandRibbonAnchorScores``
+    (the runner's aggregate signal) and ``grandIconAnchorScores``
     (the debug overlay's per-row breakdown). Pin both fields — the
     Rust serde / TS DTO mirror them by exact name."""
     import mash_cv.cv as cv
@@ -4507,7 +4820,7 @@ def test_find_supports_surfaces_grand_section_diagnostics(monkeypatch):
     if not os.path.isfile(fixture):
         pytest.skip("grand_support_bond.png fixture not available")
 
-    cv._load_templates(_PROD_CN_TEMPLATES_DIR)
+    _load_cn_support_templates()
     img = cv2.imread(fixture, cv2.IMREAD_COLOR)
     monkeypatch.setattr(cv, "_get_ocr", lambda: None)
     result = cv._find_supports(
@@ -4522,7 +4835,7 @@ def test_find_supports_surfaces_grand_section_diagnostics(monkeypatch):
     diag = result["diagnostics"]
     assert diag["isGrandSectionVisible"] is True
     anchors = diag["confirmButtonAnchors"]
-    scores = diag["grandRibbonAnchorScores"]
+    scores = diag["grandIconAnchorScores"]
     assert len(scores) == len(anchors), (scores, anchors)
     # At least one row must clear the threshold (the fixture is the
     # Grand-section capture). Per-row hits drive the overlay colour.
@@ -4530,14 +4843,14 @@ def test_find_supports_surfaces_grand_section_diagnostics(monkeypatch):
         s is not None and s >= cv.SUPPORT_GRAND_BADGE_MATCH_THRESHOLD
         for s in scores
     ]
-    assert any(hits), scores
+    assert all(hits), scores
 
 
 def test_support_skill_details_reads_merged_ten_contours_without_ocr(monkeypatch):
     import mash_cv.cv as cv
 
     cv._set_server("CN")
-    cv._load_templates(_PROD_CN_TEMPLATES_DIR)
+    _load_cn_support_templates()
 
     try:
         img = cv2.imread(os.path.join(_SUPPORT_FIXTURES_DIR, "error_10_10_1.png"))
@@ -4640,7 +4953,7 @@ def test_cn_extra_class_filter_dialog_probe_rejects_closed_support_page(width):
 
 _RAPIDOCR_AVAILABLE = True
 try:
-    import rapidocr_onnxruntime  # noqa: F401
+    import rapidocr  # noqa: F401
 except Exception:  # noqa: BLE001
     _RAPIDOCR_AVAILABLE = False
 
@@ -4649,7 +4962,7 @@ _SUPPORT_SCREENSHOT = os.path.join(_TEST_SCREENSHOTS_DIR, "support_select.png")
 
 @pytest.mark.skipif(
     not _RAPIDOCR_AVAILABLE,
-    reason="rapidocr_onnxruntime not installed",
+    reason="rapidocr not installed",
 )
 @pytest.mark.skipif(
     not os.path.isfile(_SUPPORT_SCREENSHOT),
@@ -4926,9 +5239,68 @@ def _build_template_png(
 
 
 class TestVerifySupportCE:
-    """Synthetic-only tests for ``_verify_support_ce`` — the bundled CE
-    PNGs under ``src-tauri/assets/ces/`` are gitignored, so we build a
-    template + screenshot pair in tmp_path for each scenario."""
+    """Offline CE verification with synthetic pairs and checked-in artwork crops."""
+
+    @pytest.mark.parametrize("size", [(2560, 1440), (1920, 1080), (1280, 720)])
+    def test_full_match_ignores_event_bonus_and_mlb_on_real_jp_ce(self, size):
+        from mash_cv.cv import _load_ce_template, _support_crop, _verify_support_ce
+
+        # Retain only the CE search window from the user's screenshot;
+        # no player names or other account data are needed for this probe.
+        img = _make_bgr_image(1920, 1080)
+        img[791:877, 58:336] = cv2.imread(os.path.join(
+            _SUPPORT_FIXTURES_DIR, "ce_1966_event_bonus_jp.png"
+        ))
+        img = cv2.resize(img, size, interpolation=cv2.INTER_AREA)
+        region = {"x": 0.030, "y": 0.732, "w": 0.145, "h": 0.080}
+        template_path = os.path.join(_SUPPORT_FIXTURES_DIR, "ce_1966_card.png")
+        target_w, target_h = _ce_target_pixel_size(*size)
+        tmpl = _load_ce_template(template_path, target_w, target_h)
+        crop_gray = cv2.cvtColor(_support_crop(img, region), cv2.COLOR_BGR2GRAY)
+        unmasked_score = cv2.minMaxLoc(cv2.matchTemplate(
+            crop_gray, tmpl, cv2.TM_CCOEFF_NORMED
+        ))[1]
+
+        assert unmasked_score < 0.60
+        result = _verify_support_ce(img, region, template_path, 0.70)
+        full = next(check for check in result["artworkChecks"] if check["variant"] == "full")
+        assert full["score"] > 0.75, result
+        assert full["passed"] is True
+        assert result["threshold"] == 0.70
+        assert result["fullGateThreshold"] == 0.60
+        assert result["passed"] is True, result
+
+    @pytest.mark.parametrize("size", [(2560, 1440), (1920, 1080)])
+    @pytest.mark.parametrize("wrong_ce", [48, 910])
+    def test_masked_full_match_still_rejects_other_ce_artwork(self, size, wrong_ce):
+        from mash_cv.cv import _verify_support_ce
+
+        img = _make_bgr_image(1920, 1080)
+        img[791:877, 58:336] = cv2.imread(os.path.join(
+            _SUPPORT_FIXTURES_DIR, "ce_1966_event_bonus_jp.png"
+        ))
+        img = cv2.resize(img, size, interpolation=cv2.INTER_AREA)
+        result = _verify_support_ce(
+            img,
+            {"x": 0.030, "y": 0.732, "w": 0.145, "h": 0.080},
+            os.path.join(_SUPPORT_FIXTURES_DIR, f"ce_{wrong_ce}_card.png"),
+            0.70,
+        )
+        assert result["passed"] is False, result
+
+    @pytest.mark.parametrize("background", [0, 128, 255])
+    def test_masked_full_match_rejects_constant_search_window(self, background):
+        from mash_cv.cv import _verify_support_ce
+
+        result = _verify_support_ce(
+            _make_bgr_image(1920, 1080, (background,) * 3),
+            {"x": 0.030, "y": 0.732, "w": 0.145, "h": 0.080},
+            os.path.join(_SUPPORT_FIXTURES_DIR, "ce_1966_card.png"),
+            0.70,
+        )
+        assert np.isfinite(result["score"])
+        assert all(np.isfinite(check["score"]) for check in result["artworkChecks"])
+        assert result["passed"] is False, result
 
     def test_returns_zero_for_empty_image(self):
         from mash_cv.cv import _verify_support_ce
@@ -5555,6 +5927,63 @@ class TestGrandBondDecorationIcons:
         # an accidental tweak (e.g. setting it to 0.10 because slot
         # width changed in some other server) is caught loudly.
         assert 0.15 <= BOND_CE_ARTWORK_INSET_FRAC <= 0.20
+
+    @pytest.mark.parametrize("frame_size", [(1920, 1080), (2560, 1440)])
+    def test_inset_matches_full_width_bond_artwork_at_rendered_scale(self, frame_size):
+        from mash_cv.cv import _verify_support_ce
+
+        frame_w, frame_h = frame_size
+        slot = cv2.imread(os.path.join(_SUPPORT_FIXTURES_DIR, "ce_1893_grand_slot_cn.png"))
+        assert slot is not None
+        region = self._slot_region(button_y_norm=509 / 1080, slot=1)
+        x, y = round(region["x"] * frame_w), round(region["y"] * frame_h)
+        w, h = round(region["w"] * frame_w), round(region["h"] * frame_h)
+        img = np.zeros((frame_h, frame_w, 3), dtype=np.uint8)
+        img[y : y + h, x : x + w] = cv2.resize(slot, (w, h))
+
+        result = _verify_support_ce(
+            img,
+            region,
+            os.path.join(_SUPPORT_FIXTURES_DIR, "ce_1893_card.png"),
+            0.70,
+            mlb_required=True,
+            grand_bond_ce_mode="bondNp",
+        )
+        assert result["passed"], result
+        assert result["fullGatePassed"], result
+        assert any(
+            check["regionKind"] == "inset" and check["selected"]
+            for check in result["artworkChecks"]
+        ), result
+
+        full = next(
+            check for check in result["artworkChecks"]
+            if check["regionKind"] == "full" and check["variant"] == "full"
+        )
+        assert result["fullGateScore"] == full["score"]
+        strict = _verify_support_ce(
+            img,
+            region,
+            os.path.join(_SUPPORT_FIXTURES_DIR, "ce_1893_card.png"),
+            0.70,
+            mlb_required=True,
+            grand_bond_ce_mode="bondNp",
+            full_gate_threshold=(full["score"] + result["score"]) / 2,
+        )
+        selected = next(check for check in strict["artworkChecks"] if check["selected"])
+        assert selected["regionKind"] == "full", strict
+        assert strict["fullGateScore"] == full["score"]
+        assert not strict["fullGatePassed"] and not strict["passed"], strict
+
+        wrong = _verify_support_ce(
+            img,
+            region,
+            os.path.join(_SUPPORT_FIXTURES_DIR, "ce_910_card.png"),
+            0.70,
+            mlb_required=True,
+            grand_bond_ce_mode="bondNp",
+        )
+        assert not wrong["passed"], wrong
 
     def test_bond_mode_falls_back_to_full_artwork_region(self, tmp_path):
         """Some Grand-link CE thumbnails already match the full slot region.
@@ -6492,6 +6921,19 @@ def test_craft_essence_scroll_end_probe_rejects_top_of_list(width):
     assert result["found"] is False
 
 
+@pytest.mark.parametrize("width", (1280, 1920, 2560))
+def test_craft_essence_scroll_end_probe_recognizes_captured_bottom_of_list(width):
+    _load_craft_essence_enhancement_assets()
+    img = _ce_enhancement_fixture("enhancement_ce_inventory_bottom_sparse.png")
+    if width != img.shape[1]:
+        img = cv2.resize(img, (width, int(img.shape[0] * width / img.shape[1])))
+
+    result = mash_cv._find_element_by_name(
+        img, "CraftEssenceEnhancement", "element_enhancement_ce_scroll_end",
+    )
+    assert result["found"], result
+
+
 @pytest.mark.parametrize("width", (1920, 2560))
 @pytest.mark.parametrize(
     ("fixture", "expected_y", "expected_at_top"),
@@ -7105,6 +7547,68 @@ def test_read_craft_essence_grid_reads_level_breaks_lock_and_art():
     )
 
 
+def test_recognize_ce_cell_levels_reads_whole_labels_at_2560px():
+    _load_craft_essence_enhancement_assets()
+    img = _ce_enhancement_fixture("enhancement_ce_inventory_strategy.png")
+    cmd = {
+        "anchorTemplateKey": "enhancement_ce/item_ce_bar_bronze",
+        "anchorTemplateReferenceWidth": 1920,
+        "region": {"x": 0.055, "y": 0.251, "w": 0.755, "h": 0.747},
+    }
+    grid = mash_cv._find_item_grid(img, cmd)
+    cells = grid["gridCells"]
+    img = cv2.resize(img, (2560, 1440))
+    levels = mash_cv.cv._recognize_ce_cell_levels(img, cells)
+    assert len(levels) == 21
+    assert [levels[index][0] for index in range(11)] == (
+        [(44, 50)] + [(11, 55)] * 2 + [(9, 55)] * 3 + [(6, 50)] * 5
+    )
+    assert all(levels[index][0] == (1, 15) for index in range(11, 21))
+
+
+def test_recognize_ce_cell_levels_requires_complete_confident_known_levels(monkeypatch):
+    reads = [
+        ("级11/55", 0.99),
+        ("等级1/15", 0.95),
+        ("等级11/55", 0.79),
+        ("等级56/55", 0.99),
+        ("等级1/99", 0.99),
+        ("1155", 0.99),
+        ("级11 1/55", 0.99),
+        ("11/55 1/55", 0.99),
+    ]
+
+    class FakeOCR:
+        def text_recognizer(self, crops):
+            assert len(crops) == len(reads)
+            assert all(crop.size for crop in crops)
+            return reads, 0.01
+
+    monkeypatch.setattr(mash_cv.cv, "_get_ocr", FakeOCR)
+    cells = [{"region": {"x": 0.1, "y": 0.2, "w": 0.1, "h": 0.2}}] * len(reads)
+    assert mash_cv.cv._recognize_ce_cell_levels(
+        np.zeros((1080, 1920, 3), dtype=np.uint8), cells
+    ) == {
+        0: ((11, 55), 0.99, "级11/55"),
+        1: ((1, 15), 0.95, "等级1/15"),
+    }
+
+
+@pytest.mark.parametrize("mode", ("missing", "failure", "short_batch"))
+def test_recognize_ce_cell_levels_preserves_detector_fallback(monkeypatch, mode):
+    class FakeOCR:
+        def text_recognizer(self, _crops):
+            if mode == "failure":
+                raise RuntimeError("worker failed")
+            return [], 0.01
+
+    monkeypatch.setattr(mash_cv.cv, "_get_ocr", lambda: None if mode == "missing" else FakeOCR())
+    cells = [{"region": {"x": 0.1, "y": 0.2, "w": 0.1, "h": 0.2}}]
+    assert mash_cv.cv._recognize_ce_cell_levels(
+        np.zeros((1080, 1920, 3), dtype=np.uint8), cells
+    ) == {}
+
+
 def test_read_craft_essence_material_grid_never_marks_unlocked_food_as_locked():
     _load_craft_essence_enhancement_assets()
     img = _ce_enhancement_fixture("enhancement_ce_select_exp.png")
@@ -7177,7 +7681,7 @@ def test_read_craft_essence_material_grid_marks_only_same_target_food():
         and cell["levelCap"] == 10
         and cell["rarity"] == 1
         and not cell["locked"]
-        and cell["sameAsTargetText"] == "突破板限"
+        and cell["sameAsTargetText"] == "突破极限"
         and cell["sameAsTargetConfidence"]
         >= result["diagnostics"]["sameTargetOcrMinConfidence"]
         and cell["sameAsTargetScore"]
@@ -7252,3 +7756,14 @@ def test_read_craft_essence_grid_drops_clipped_rows_during_scroll(fixture):
         and not cell["locked"]
         for cell in result["cells"]
     )
+
+
+def test_bond_servant_match_prefers_exact_variant_over_perfect_substring(monkeypatch):
+    from mash_cv import cv
+    monkeypatch.setattr(cv, "_load_servant_catalog", lambda: [
+        {"nameCN": "贞德〔Alter〕", "id": 1},
+        {"nameCN": "贞德·Alter·Santa·Lily", "id": 2},
+    ])
+    result = cv._best_servant_match("贞德·Alter·Santa·Lily", "nameCN")
+    assert result["id"] == 2
+    assert result["score"] == 1.0

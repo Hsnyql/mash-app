@@ -1,11 +1,12 @@
 //! Servant catalog parsing and variant expansion.
 
+use super::data::{catalog_json, CatalogCache};
 use super::portraits::pick_faces_desc_in;
 use crate::commands::runtime::resolve_servant_assets_dir;
 use crate::enhancement_runner::EnhancementTarget;
 use crate::server::Server;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::Arc;
 
 #[derive(serde::Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -13,11 +14,16 @@ pub(crate) struct ServantNameAlias {
     pub(crate) ids: Vec<u32>,
     pub(crate) name_jp: Option<String>,
     pub(crate) name_cn: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) name_tw: Option<String>,
 }
 
 #[derive(serde::Serialize, Clone)]
 pub(crate) struct ServantInfo {
+    /// App-facing collection number. Atlas effect ownership uses `atlas_id`.
     pub(crate) id: u32,
+    #[serde(skip_serializing)]
+    pub(crate) atlas_id: u32,
     #[serde(skip_serializing)]
     pub(crate) servant_type: String,
     #[serde(rename = "variantKey")]
@@ -31,13 +37,19 @@ pub(crate) struct ServantInfo {
     #[serde(skip_serializing)]
     pub(crate) recognition_names_jp: Vec<String>,
     #[serde(skip_serializing)]
+    pub(crate) recognition_names_tw: Vec<String>,
+    #[serde(skip_serializing)]
     pub(crate) recognition_np_names_cn: Vec<String>,
     #[serde(skip_serializing)]
     pub(crate) recognition_np_names_jp: Vec<String>,
+    #[serde(skip_serializing)]
+    pub(crate) recognition_np_names_tw: Vec<String>,
     pub(crate) name_cn: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) name_cn_server: Option<String>,
     pub(crate) name_jp: String,
+    #[serde(rename = "nameTW", skip_serializing_if = "Option::is_none")]
+    pub(crate) name_tw: Option<String>,
     pub(crate) name_en: String,
     pub(crate) name_other: Option<String>,
     #[serde(
@@ -54,10 +66,11 @@ pub(crate) struct ServantInfo {
 }
 
 pub(crate) fn load_enhancement_target(
-    app: &tauri::AppHandle,
+    app: &crate::ProfileApp,
     variant_key: &str,
 ) -> Result<EnhancementTarget, String> {
-    let servant = servants_data()
+    let servants = servants_data()?;
+    let servant = servants
         .iter()
         .find(|s| s.variant_key == variant_key)
         .ok_or_else(|| format!("未找到目标从者 variantKey: {variant_key}"))?;
@@ -130,8 +143,9 @@ pub(crate) fn servant_name_aliases(value: &serde_json::Value) -> Vec<ServantName
                 ids: u32_array_field(entry, &["ids"]),
                 name_jp: string_field(entry, &["nameJP", "name_jp"]),
                 name_cn: string_field(entry, &["nameCN", "name_cn"]),
+                name_tw: string_field(entry, &["nameTW"]),
             };
-            if alias.name_jp.is_none() && alias.name_cn.is_none() {
+            if alias.name_jp.is_none() && alias.name_cn.is_none() && alias.name_tw.is_none() {
                 None
             } else {
                 Some(alias)
@@ -252,6 +266,7 @@ fn variant_recognition_names(
         match server {
             Server::Jp => alias.name_jp.as_deref(),
             Server::Cn => alias.name_cn.as_deref(),
+            Server::Tw => alias.name_tw.as_deref(),
         }
     }
     let mut names = Vec::new();
@@ -268,26 +283,41 @@ fn variant_recognition_names(
     for id in ids {
         let name = aliases
             .iter()
-            .find(|alias| alias.ids.contains(id))
-            .and_then(|alias| alias_name(alias, server))
+            .filter(|alias| alias.ids.contains(id))
+            .find_map(|alias| alias_name(alias, server))
             .unwrap_or(base_name);
         push_unique_nonempty(&mut names, name);
     }
     names
 }
 
-pub(crate) fn servants_data() -> &'static [ServantInfo] {
-    static SERVANTS: OnceLock<Vec<ServantInfo>> = OnceLock::new();
-    SERVANTS.get_or_init(|| {
+pub(crate) fn servants_data() -> Result<Arc<Vec<ServantInfo>>, String> {
+    servants_data_for_server(Server::Jp)
+}
+
+pub(crate) fn servants_data_for_server(server: Server) -> Result<Arc<Vec<ServantInfo>>, String> {
+    static SERVANTS: CatalogCache<Vec<ServantInfo>> = CatalogCache::new();
+    static TW_SERVANTS: CatalogCache<Vec<ServantInfo>> = CatalogCache::new();
+    let (cache, variants, localized_variants) = if server == Server::Tw {
+        (
+            &TW_SERVANTS,
+            "servants_variants_tw.json",
+            None,
+        )
+    } else {
+        (
+            &SERVANTS,
+            "servants_variants.json",
+            Some("servants_variants_cn.json"),
+        )
+    };
+    cache.get_or_try_init(|| {
         let raw: Vec<serde_json::Value> =
-            serde_json::from_str(include_str!("../../resources/servants.json"))
-                .expect("invalid servants.json");
+            catalog_json("servants.json")?;
         let variants_raw: Vec<serde_json::Value> =
-            serde_json::from_str(include_str!("../../resources/servants_variants.json"))
-                .expect("invalid servants_variants.json");
+            catalog_json(variants)?;
         let variants_cn_raw: Vec<serde_json::Value> =
-            serde_json::from_str(include_str!("../../resources/servants_variants_cn.json"))
-                .expect("invalid servants_variants_cn.json");
+            localized_variants.map(catalog_json).transpose()?.unwrap_or_default();
         let variants_by_id: HashMap<u32, Vec<serde_json::Value>> = variants_raw
             .into_iter()
             .filter_map(|entry| {
@@ -305,14 +335,20 @@ pub(crate) fn servants_data() -> &'static [ServantInfo] {
             })
             .collect();
 
-        raw.iter()
+        Ok(raw.iter()
             .enumerate()
             .flat_map(|(idx, s)| {
                 let result = (|| {
                     let id = u32_field(s, &["collectionNo", "id"])?;
-                    let name_cn = string_field(s, &["nameCN", "name_cn"])?;
+                    let atlas_id = u32_field(s, &["id"])?;
+                    let name_tw = string_field(s, &["nameTW"]);
+                    let name_cn = if server == Server::Tw {
+                        name_tw.clone()
+                    } else {
+                        string_field(s, &["nameCN", "name_cn"])
+                    }?;
                     let name_cn_server = string_field(s, &["nameCNServer", "name_cn_server"]);
-                    let name_jp = string_field(s, &["nameJP", "name_jp"])?;
+                    let name_jp = string_field(s, &["nameJP", "name_jp"]).or_else(|| name_tw.clone())?;
                     let name_en = string_field(s, &["nameEN", "name_en", "name"]).unwrap_or_default();
                     let name_other = string_field(s, &["nameOther", "name_other"]);
                     let over_write_servant_names = servant_name_aliases(s);
@@ -363,10 +399,18 @@ pub(crate) fn servants_data() -> &'static [ServantInfo] {
                                     &portrait_ids,
                                     Server::Jp,
                                 );
+                                let recognition_names_tw = name_tw.as_ref().map_or_else(Vec::new, |name|
+                                    variant_recognition_names(name, &over_write_servant_names, &portrait_ids, Server::Tw)
+                                );
                                 let recognition_np_names_cn = variant_np_names(np_variant);
                                 let recognition_np_names_jp = variant_np_names(variant);
                                 let name_alias =
                                     variant_name_alias(&over_write_servant_names, face_id);
+                                let variant_name_tw = face_id.and_then(|id| {
+                                    over_write_servant_names.iter()
+                                        .filter(|alias| alias.ids.contains(&id))
+                                        .find_map(|alias| alias.name_tw.clone())
+                                }).or_else(|| name_tw.clone());
                                 let variant_name_cn = name_alias
                                     .and_then(|alias| alias.name_cn.clone())
                                     .unwrap_or_else(|| name_cn.clone());
@@ -382,6 +426,7 @@ pub(crate) fn servants_data() -> &'static [ServantInfo] {
                                 };
                                 ServantInfo {
                                     id,
+                                    atlas_id,
                                     servant_type: servant_type.clone(),
                                     variant_key: format!("{id}:{}", variant_idx + 1),
                                     face_id,
@@ -390,7 +435,14 @@ pub(crate) fn servants_data() -> &'static [ServantInfo] {
                                     recognition_names_jp,
                                     recognition_np_names_cn,
                                     recognition_np_names_jp,
-                                    name_cn: variant_name_cn,
+                                    recognition_names_tw,
+                                    recognition_np_names_tw: if server == Server::Tw { variant_np_names(variant) } else { Vec::new() },
+                                    name_cn: if server == Server::Tw {
+                                        variant_name_tw.clone().unwrap_or(variant_name_cn)
+                                    } else {
+                                        variant_name_cn
+                                    },
+                                    name_tw: variant_name_tw,
                                     name_cn_server: variant_name_cn_server,
                                     name_jp: variant_name_jp,
                                     name_en: name_en.clone(),
@@ -407,6 +459,7 @@ pub(crate) fn servants_data() -> &'static [ServantInfo] {
                     } else {
                         vec![ServantInfo {
                             id,
+                            atlas_id,
                             servant_type,
                             variant_key: id.to_string(),
                             face_id: None,
@@ -425,6 +478,9 @@ pub(crate) fn servants_data() -> &'static [ServantInfo] {
                             ),
                             recognition_np_names_cn: Vec::new(),
                             recognition_np_names_jp: Vec::new(),
+                            recognition_names_tw: name_tw.iter().cloned().collect(),
+                            recognition_np_names_tw: Vec::new(),
+                            name_tw,
                             name_cn,
                             name_cn_server,
                             name_jp,
@@ -451,29 +507,50 @@ pub(crate) fn servants_data() -> &'static [ServantInfo] {
                 }
                 result.unwrap_or_default()
             })
-            .collect()
+            .collect())
     })
 }
 
 pub(crate) fn servant_np_card(id: u32) -> Option<String> {
     servants_data()
+        .ok()?
         .iter()
         .find(|servant| servant.id == id)
         .and_then(|servant| servant.noble_phantasm_card.clone())
 }
 
-pub(crate) fn selectable_servants_data() -> &'static [ServantInfo] {
-    static SELECTABLE_SERVANTS: OnceLock<Vec<ServantInfo>> = OnceLock::new();
-    SELECTABLE_SERVANTS.get_or_init(|| {
-        servants_data()
+pub(crate) fn selectable_servants_data() -> Result<Arc<Vec<ServantInfo>>, String> {
+    static SELECTABLE_SERVANTS: CatalogCache<Vec<ServantInfo>> = CatalogCache::new();
+    SELECTABLE_SERVANTS.get_or_try_init(|| {
+        Ok(servants_data()?
             .iter()
             .filter(|servant| is_selectable_servant_type(&servant.servant_type))
             .cloned()
-            .collect()
+            .collect())
     })
 }
 
 #[tauri::command]
-pub(crate) fn get_servants() -> &'static [ServantInfo] {
-    selectable_servants_data()
+pub(crate) fn get_servants(
+    server: crate::ProfileState<std::sync::Mutex<Server>>,
+) -> Result<Vec<ServantInfo>, String> {
+    Ok(selectable_servants_for_server(*server.lock().unwrap())?
+        .as_ref()
+        .clone())
+}
+
+pub(crate) fn selectable_servants_for_server(
+    server: Server,
+) -> Result<Arc<Vec<ServantInfo>>, String> {
+    if server != Server::Tw {
+        return selectable_servants_data();
+    }
+    static SELECTABLE_TW: CatalogCache<Vec<ServantInfo>> = CatalogCache::new();
+    SELECTABLE_TW.get_or_try_init(|| {
+        Ok(servants_data_for_server(server)?
+            .iter()
+            .filter(|servant| is_selectable_servant_type(&servant.servant_type))
+            .cloned()
+            .collect())
+    })
 }

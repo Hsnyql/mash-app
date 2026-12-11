@@ -12,7 +12,7 @@ Lifecycle / streaming:
 → {"cmd":"ping"}                                    ← {"ok":true}
 → {"cmd":"load_templates","dir":"..."}              ← {"ok":true,"count":3}
 → {"cmd":"load_config","path":"..."}                ← {"ok":true,"screens":4}
-→ {"cmd":"set_server","server":"JP"|"CN"}           ← {"ok":true,"server":"CN","ocrReset":true}
+→ {"cmd":"set_server","server":"JP"|"CN"|"TW"}           ← {"ok":true,"server":"CN","ocrReset":true}
 → {"cmd":"set_digit_recognition_mode","mode":"disabled"|"enabled"|"shadow"}
 → {"cmd":"set_sequence_recognition_mode","mode":"disabled"|"enabled"|"shadow"}
                                                     ← {"ok":true,"mode":"shadow"}
@@ -85,10 +85,13 @@ import re
 import sys
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from functools import partial
 from typing import TYPE_CHECKING, Any, Optional
 
 import cv2
+from mash_cv.command_codes import match_command_codes
 from mash_cv.host.io import configure_stdio, read_image
 import numpy as np
 
@@ -104,6 +107,7 @@ from mash_cv.digit_regions import (
     DEFAULT_NP_GAUGE_DIGIT_REGIONS,
     DEFAULT_NP_GAUGE_DIGIT_SLOT_REGIONS,
 )
+from mash_cv.interlude import INTERLUDE_REFERENCE_WIDTH, find_interlude_rows
 from mash_cv.recognition_diagnostics import RecognitionDiagnostics, begin_candidate, record_match
 from mash_cv.sequence_classifier import SequencePrediction, get_sequence_classifier
 
@@ -245,6 +249,9 @@ COMMAND_CARD_SUITS = ("a", "b", "q")
 # when sampling subregions.
 COMMAND_CARD_Y_WOBBLE_SCREEN = 0.012
 COMMAND_CARD_SUBREGION_X_OFFSETS: tuple[float, ...] = (0.0, 0.0, 0.0, 0.001, 0.005)
+NP_CARD_REVEAL_GRACE_MS = 100
+CARD_PRESENTATION_TIMEOUT = 1.0
+NP_REVEAL_MAX_MS = 400
 # The crit percentage is rendered right-aligned with each digit pinned to a
 # fixed slot-relative x position. Reading each digit inside its own tight
 # ROI is much more robust than scanning the whole strip — neighbouring
@@ -347,6 +354,8 @@ NP_CANNY_LOW = 80
 NP_CANNY_HIGH = 160
 NP_READY_EDGE_THRESHOLD = NP_READY_EDGE_HIGH
 NP_GAUGE_HUNDREDS_TEMPLATE_MIN_SCORE = 0.20
+# The glyph occupies roughly 22 of the 30 slot pixels in a 1080p frame.
+NP_GAUGE_HUNDREDS_GLYPH_HEIGHT_RATIOS = (0.68, 0.72, 0.76, 0.80)
 NP_GAUGE_GLOW_OFFSET_X = 0.05329166666666668
 NP_GAUGE_GLOW_OFFSET_Y = 0.026814814814814736
 NP_GAUGE_GLOW_W = 0.00625
@@ -382,26 +391,23 @@ SUPPORT_NP_BELOW_NAME_MIN_DY = 0.005
 SUPPORT_NAME_THRESHOLD = 0.65
 SUPPORT_NP_THRESHOLD = 0.65
 
-# Once the row's right-side confirmation button is located, the servant name
-# and Noble Phantasm name occupy stable horizontal strips relative to that
-# anchor. Feeding those strips directly to RapidOCR's recognition model avoids
-# running the much heavier text detector over the full support list. Values are
-# normalized to the full frame; Y offsets are anchor-top -> text-strip-top.
-# CN and JP align the actual servant value at the same column, but the
-# longer JP ``サーヴァント`` label reaches farther right. Start after that
-# label while leaving enough leading context for narrow Latin initials, and
-# preserve the previous 0.615 right edge for unusually long servant names.
-SUPPORT_ROW_NAME_REGION_X = 0.272
-SUPPORT_ROW_NAME_REGION_W = 0.343
-SUPPORT_ROW_NAME_REGION_DY = 0.085
-SUPPORT_ROW_NAME_REGION_H = 0.055
-# Skip the NP icon while extending through the trailing NP-level digit. Long
-# localized NP names can place ``Lv.5`` / ``等级5`` just past the old 0.620
-# edge, while 0.640 still stops before the right-side skill panel.
-SUPPORT_ROW_NP_REGION_X = 0.272
-SUPPORT_ROW_NP_REGION_W = 0.368
-SUPPORT_ROW_NP_REGION_DY = 0.135
-SUPPORT_ROW_NP_REGION_H = 0.060
+# The blue name/NP panel moves within the row when a friend message is shown.
+# Search near the button-relative position, then measure the text strips from
+# the panel itself. Values are normalized to the full frame.
+SUPPORT_TEXT_PANEL_SEARCH_TOP_DY = 0.072
+SUPPORT_TEXT_PANEL_SEARCH_BOTTOM_DY = 0.130
+SUPPORT_TEXT_PANEL_PROBE_X = (0.580, 0.630)
+SUPPORT_TEXT_PANEL_MIN_BLUE_HEIGHT = 0.012
+SUPPORT_TEXT_PANEL_DEFAULT_TOP_DY = 0.081
+SUPPORT_TEXT_X = 0.272
+SUPPORT_GRAND_TEXT_X = 0.300
+SUPPORT_ROW_NAME_REGION_RIGHT = 0.615
+SUPPORT_ROW_NAME_REGION_DY = 0.009
+SUPPORT_ROW_NAME_REGION_H = 0.048
+# The NP strip includes the trailing Lv. / 等级 before the skill panel.
+SUPPORT_ROW_NP_REGION_RIGHT = 0.640
+SUPPORT_ROW_NP_REGION_DY = 0.057
+SUPPORT_ROW_NP_REGION_H = 0.050
 # The servant's current level is rendered above the portrait, to the left of
 # the name/NP strips. The y-position is derived from the matched name row so
 # it remains valid after scrolling.
@@ -489,52 +495,20 @@ SUPPORT_CONFIRM_BUTTON_ROW_MATCH_TOLERANCE = 0.035
 SUPPORT_PANEL_ANCHOR_TO_SCORE_TOP_DY = 0.1667
 SUPPORT_BUTTON_ANCHOR_TO_SCORE_TOP_DY = 0.147
 
-# Bottom-left "冠位从者" ribbon overlaid on each Grand servant's
-# avatar portrait. Its position is rigidly fixed relative to the
-# row's right-side "助战编队确认" button, so probing each detected
-# confirm-button anchor at the offsets below is both cheaper and
-# more selective than the original "scan the whole avatar column"
-# approach — which kept false-matching other gold-on-blue UI
-# elements (登录顺序 button, scoreboard chrome, etc.) and either
-# kept the runner scrolling in an exhausted Grand section or stopped
-# scrolling too early on a still-full one.
-#
-# Offsets are top-left → top-left, measured in normalized space from
-# the confirm-button bbox to the ribbon bbox on
-# ``tests/test_data/screenshots/grand_support_bond.png`` (1440×2560,
-# CN client). The y-pitch between rows is rigid because the list
-# uses fixed row heights, so the same delta lands on every row.
-#
-# Multiple ribbon templates ship for visual variants of the same
-# badge — the base "冠位从者" text plus the bright gold-with-side-
-# flourish version that decorates fully-bonded / featured Grand
-# rows. Both occupy the same on-screen rectangle, so we share the
-# offsets/W/H and just template-match each variant separately,
-# taking the per-anchor max as the row's score. Adding a new
-# variant is "drop a PNG in templates/ and append the stem here";
-# runtime requests fail if a referenced variant is missing.
-SUPPORT_GRAND_BADGE_TEMPLATES = (
-    "screen_support/text_grand_servant_support_bottom_line",
-    "screen_support/text_grand_servant_support_bottom_line_2",
-)
-SUPPORT_GRAND_BADGE_DX = -0.811
-SUPPORT_GRAND_BADGE_DY = 0.201
-SUPPORT_GRAND_BADGE_W = 0.123
-SUPPORT_GRAND_BADGE_H = 0.019
-# Small slack so per-frame jitter and minor source-resolution drift
-# don't drop a real match. Empirically the badge top-left stayed
-# within ±5 px on the fixtures we have, but 0.012 (≈18 px at 1440p
-# height / 30 px at 2560 width) keeps headroom without enlarging the
-# ROI enough to start picking up neighbouring UI.
-SUPPORT_GRAND_BADGE_ROI_PAD_X = 0.012
-SUPPORT_GRAND_BADGE_ROI_PAD_Y = 0.012
-# Grand row matches landed at 0.72–1.00 in the test fixture; the
-# next-best non-row match peaked at 0.62 and sat outside any
-# confirm-button anchor's projected ribbon ROI anyway. 0.65 gives
-# clean separation while still allowing for a partial overlay
-# (e.g. the bond-CE gem icon clipping the ribbon's right edge on
-# rows whose 等级 number is wide).
-SUPPORT_GRAND_BADGE_MATCH_THRESHOLD = 0.65
+# The red craft-essence icon above the three Grand CE slots is a
+# fixed UI element, unlike the avatar ribbon's text and bright flourish.
+# Dimensions/offsets come from the 2560×1440 fixture. Search only the
+# icon's projected position in each confirmed support row.
+SUPPORT_GRAND_BADGE_TEMPLATE = "shared/icon_grand_craft_essence"
+SUPPORT_GRAND_BADGE_DX = -0.678125
+SUPPORT_GRAND_BADGE_DY = -0.01597222222222222
+SUPPORT_GRAND_BADGE_W = 43 / 2560
+SUPPORT_GRAND_BADGE_H = 50 / 1440
+SUPPORT_GRAND_BADGE_ROI_PAD_X = 0.006
+SUPPORT_GRAND_BADGE_ROI_PAD_Y = 0.008
+# Real Grand rows score 0.939–1.000 at 2560/1920/1280 widths;
+# ordinary rows in the negative fixtures peak at 0.264.
+SUPPORT_GRAND_BADGE_MATCH_THRESHOLD = 0.80
 
 # Per-row NMS y-distance — rows are pitched ~0.28 apart in the list,
 # so 0.05 collapses any duplicate masks (which only ever occur from
@@ -1070,6 +1044,7 @@ CE_GRID_LEVEL_CAPS = {
     100: (5, 4),
 }
 CE_MAIN_TARGET_LEVEL_CAPS = frozenset({10, 20, 50, 100})
+CE_MAIN_LEVEL_OCR_MIN_CONFIDENCE = 0.80
 
 
 def _norm_rect_from_px(x: float, y: float, width: float, height: float, img_w: int, img_h: int) -> dict:
@@ -1380,9 +1355,39 @@ def _read_craft_essence_main_target(img: np.ndarray) -> dict:
                     "text": text,
                     "region": region,
                 }
-            cap_only = _parse_ce_main_cap_only_text(text)
-            if cap_only is not None:
-                cap_only_evidence.setdefault(cap_only, text)
+            for token in text.split():
+                cap_only = _parse_ce_main_cap_only_text(token)
+                if cap_only is not None:
+                    cap_only_evidence.setdefault(cap_only, text)
+
+    # Detection can miss narrow current-level digits (11/50 -> 150). Read the
+    # entire fixed level ROI directly so those digits reach the recognizer.
+    recognizer = getattr(_get_ocr(), "text_recognizer", None)
+    if callable(recognizer) and img.size:
+        h, w = img.shape[:2]
+        x, y, rw, rh = _slot_to_pixels(region, w, h)
+        try:
+            reads, _elapsed = recognizer([img[y : y + rh, x : x + rw]])
+        except Exception:  # noqa: BLE001 - preserve detector-only evidence
+            reads = []
+        if reads:
+            text, confidence = reads[0]
+            text = str(text).strip()
+            match = re.fullmatch(r"(\d{1,3})[/／](\d{1,3})", text)
+            if match and float(confidence or 0.0) >= CE_MAIN_LEVEL_OCR_MIN_CONFIDENCE:
+                level, cap = map(int, match.groups())
+                if (
+                    cap in CE_MAIN_TARGET_LEVEL_CAPS
+                    and 1 <= level <= cap
+                    and (not cap_only_evidence or set(cap_only_evidence) == {cap})
+                ):
+                    return {
+                        "found": True,
+                        "level": level,
+                        "levelCap": cap,
+                        "text": text,
+                        "region": region,
+                    }
     if len(cap_only_evidence) == 1:
         cap, text = next(iter(cap_only_evidence.items()))
         return {
@@ -1447,6 +1452,42 @@ def _best_ce_level_read(ocr: dict) -> tuple[Optional[tuple[int, int]], float, st
             level_confidence = confidence
             level_text = str(fragment.get("text", ""))
     return level_read, level_confidence, level_text
+
+
+def _recognize_ce_cell_levels(img: np.ndarray, cells: list[dict]) -> dict:
+    """Read whole fixed labels without detector splits losing narrow digits.
+
+    PP-OCRv6 can split ``11/55`` into overlapping ``级11`` and ``1/55``
+    boxes, or miss a label entirely. The grid anchors already locate each
+    label, so recognize these crops in one batch before detector fallbacks.
+    Require a complete slash-separated read and a known cap at >=0.80.
+    """
+    if not cells or not img.size:
+        return {}
+    recognizer = getattr(_get_ocr(), "text_recognizer", None)
+    if not callable(recognizer):
+        return {}
+    h, w = img.shape[:2]
+    crops = []
+    for cell in cells:
+        x, y, rw, rh = _slot_to_pixels(_ce_cell_level_region(cell["region"]), w, h)
+        crops.append(img[y : y + rh, x : x + rw])
+    try:
+        reads, _elapsed = recognizer(crops)
+    except Exception:  # noqa: BLE001 - retain detector fallbacks
+        return {}
+    if len(reads) != len(cells):
+        return {}
+    levels = {}
+    for index, (text, confidence) in enumerate(reads):
+        text = str(text).strip()
+        confidence = float(confidence or 0.0)
+        if not re.fullmatch(r"\D*\d{1,3}[/／]\d{1,3}", text) or confidence < 0.80:
+            continue
+        parsed = _parse_ce_level_text(text)
+        if parsed is not None:
+            levels[index] = (parsed, confidence, text)
+    return levels
 
 
 def _ce_cell_lock_region(cell_region: dict) -> dict:
@@ -1634,14 +1675,18 @@ def _read_craft_essence_grid(img: np.ndarray, cmd: dict) -> dict:
     ]
     lock_template = _get_template(CE_GRID_LOCK_TEMPLATE)
     grid_ocr = _ocr_region(img, list_region)
+    direct_levels = _recognize_ce_cell_levels(img, cells)
     output_cells: list[dict] = []
     invalid_cells = 0
 
-    for cell in cells:
+    for index, cell in enumerate(cells):
         region = cell["region"]
         level_region = _ce_cell_level_region(region)
-        ocr = _ocr_region(img, level_region)
-        level_read, level_confidence, level_text = _best_ce_level_read(ocr)
+        if index in direct_levels:
+            level_read, level_confidence, level_text = direct_levels[index]
+        else:
+            ocr = _ocr_region(img, level_region)
+            level_read, level_confidence, level_text = _best_ce_level_read(ocr)
         if level_read is None:
             fallback_region = _ce_cell_level_fallback_region(region)
             for scale in (1.5, 2.5):
@@ -1869,10 +1914,12 @@ def _find_all_template_matches(
     template_key: str,
     region: dict,
     threshold: float,
+    width_scales: tuple[float, ...] = (1.0,),
+    template_reference_width: Optional[float] = None,
 ) -> list[dict]:
     """Return vertically distinct matches for one static UI label."""
     tmpl = _get_template(template_key)
-    tmpl = _scale_static_template_for_image(tmpl, img, template_key)
+    tmpl = _scale_static_template_for_image(tmpl, img, template_key, template_reference_width)
     h, w = img.shape[:2]
     rx = max(0, int(round(float(region["x"]) * w)))
     ry = max(0, int(round(float(region["y"]) * h)))
@@ -1882,33 +1929,40 @@ def _find_all_template_matches(
     if crop.size == 0:
         return []
     gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
-    th, tw = tmpl.shape[:2]
-    if tw > gray.shape[1] or th > gray.shape[0]:
-        return []
-
-    result = cv2.matchTemplate(gray, tmpl, cv2.TM_CCOEFF_NORMED)
     matches: list[dict] = []
-    while True:
-        _, max_val, _, max_loc = cv2.minMaxLoc(result)
-        score = float(max_val)
-        if score < threshold:
-            break
-        x, y = max_loc
-        matches.append(
-            {
-                "x": (rx + x) / w,
-                "y": (ry + y) / h,
-                "w": tw / w,
-                "h": th / h,
-                "score": score,
-            }
+    for scale in width_scales:
+        th, base_w = tmpl.shape[:2]
+        tw = max(1, round(base_w * scale))
+        if tw > gray.shape[1] or th > gray.shape[0]:
+            continue
+        scaled = tmpl if tw == base_w else cv2.resize(
+            tmpl, (tw, th),
+            interpolation=cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC,
         )
-        x0 = max(0, x - tw // 2)
-        y0 = max(0, y - th)
-        x1 = min(result.shape[1], x + tw // 2)
-        y1 = min(result.shape[0], y + th)
-        result[y0:y1, x0:x1] = -1.0
-    return sorted(matches, key=lambda match: (match["y"], match["x"]))
+        result = cv2.matchTemplate(gray, scaled, cv2.TM_CCOEFF_NORMED)
+        while True:
+            _, max_val, _, max_loc = cv2.minMaxLoc(result)
+            score = float(max_val)
+            if score < threshold:
+                break
+            x, y = max_loc
+            matches.append({
+                "x": (rx + x) / w, "y": (ry + y) / h,
+                "w": tw / w, "h": th / h, "score": score,
+            })
+            x0 = max(0, x - tw // 2)
+            y0 = max(0, y - th)
+            x1 = min(result.shape[1], x + tw // 2)
+            y1 = min(result.shape[0], y + th)
+            result[y0:y1, x0:x1] = -1.0
+    if len(width_scales) == 1:
+        return sorted(matches, key=lambda match: (match["y"], match["x"]))
+    # Different title widths can match the same row. Keep its strongest match.
+    distinct: list[dict] = []
+    for match in sorted(matches, key=lambda match: match["score"], reverse=True):
+        if not any(abs(match["y"] - other["y"]) < match["h"] for other in distinct):
+            distinct.append(match)
+    return sorted(distinct, key=lambda match: (match["y"], match["x"]))
 
 
 def _rank_up_quest_row_color_stats(img: np.ndarray, row: dict) -> tuple[float, float, float]:
@@ -1934,11 +1988,15 @@ def _rank_up_quest_row_color_stats(img: np.ndarray, row: dict) -> tuple[float, f
 
 
 def _find_rank_up_quest_rows(img: np.ndarray) -> dict:
+    row_config = config.get("screens", {}).get("RankUpQuest", {}).get("rowDetection", {})
+    width_scales = tuple(row_config.get("anchorWidthScales", (1.0,)))
+    pair_by_left_edge = row_config.get("anchorPairAlignment", "center") == "left"
     rank_anchors = _find_all_template_matches(
         img,
         RANK_UP_QUEST_ROW_TEMPLATE,
         RANK_UP_QUEST_LIST_REGION,
         RANK_UP_QUEST_ANCHOR_THRESHOLD,
+        width_scales=width_scales,
     )
     cost_anchors = _find_all_template_matches(
         img,
@@ -1956,7 +2014,7 @@ def _find_rank_up_quest_rows(img: np.ndarray) -> dict:
                 continue
             rank_cx = rank["x"] + rank["w"] / 2.0
             dy = cost["y"] - rank["y"]
-            dx = abs(cost_cx - rank_cx)
+            dx = abs(cost["x"] - rank["x"]) if pair_by_left_edge else abs(cost_cx - rank_cx)
             if not (RANK_UP_QUEST_PAIR_DY_MIN <= dy <= RANK_UP_QUEST_PAIR_DY_MAX):
                 continue
             if dx > RANK_UP_QUEST_PAIR_DX_MAX:
@@ -2028,6 +2086,19 @@ def _find_rank_up_quest_rows(img: np.ndarray) -> dict:
     }
 
 
+def _find_interlude_rows(img: np.ndarray, screen: str) -> dict:
+    return find_interlude_rows(
+        img,
+        screen,
+        find_matches=partial(
+            _find_all_template_matches, template_reference_width=INTERLUDE_REFERENCE_WIDTH,
+        ),
+        find_element=partial(
+            _find_element, template_reference_width=INTERLUDE_REFERENCE_WIDTH,
+        ),
+    )
+
+
 def _named_targets(screen: dict) -> list[tuple[str, dict]]:
     targets: list[tuple[str, dict]] = []
     detect = screen.get("detect")
@@ -2080,6 +2151,21 @@ def _find_element_by_name(
             "found": False,
             "error": f"unknown element: {screen_name}.{element_name}",
         }
+    if pattern := element.get("textPattern"):
+        fragments = _ocr_region(img, element["region"]).get("fragments", [])
+        for fragment in fragments:
+            content = re.sub(r"\s+", "", fragment["text"])
+            score = fragment["ocrConfidence"]
+            if score >= 0.8 and re.fullmatch(pattern, content):
+                box = fragment["region"]
+                return {
+                    "found": True,
+                    "score": score,
+                    "x": box["x"] + box["w"] / 2,
+                    "y": box["y"] + box["h"] / 2,
+                    "region": box,
+                }
+        return {"found": False}
     template_key = element.get("template")
     if not template_key:
         return {"found": False, "error": "element missing 'template'"}
@@ -2152,6 +2238,7 @@ def _detect_screen(
                         option.get("region", region),
                         float(option.get("threshold", threshold)),
                         key,
+                        option.get("templateReferenceWidth"),
                     )
                 if result.get("found"):
                     screen_score = float(result.get("score", 0.0))
@@ -2239,16 +2326,6 @@ BATTLE_DIGIT_THRESHOLD = 0.8
 # certainly either the slash separator (handled separately) or a
 # spurious detection from neighbouring UI text — drop the outlier.
 BATTLE_DIGIT_COHESION_GAP_RATIO = 0.6
-# After NMS we also drop any kept candidate whose match score is more
-# than this margin below the best surviving candidate. Real digits in
-# the same frame match at very similar scores (within a few %); a
-# detection that's noticeably worse is almost always a coincidence — a
-# narrow ``digit_1`` template lighting up on a vertical seam inside the
-# label background, the right edge of an adjacent UI element, etc.
-# CN observed: real digits 0.999, label-seam ``digit_1`` 0.89 ⇒ margin
-# 0.08 cleanly drops the artefact while leaving genuine in-frame
-# scoring noise alone.
-BATTLE_DIGIT_SCORE_MARGIN = 0.08
 
 BOND_LEVEL_UP_SCREEN = "BattleResultBondLevelUp"
 BOND_LEVEL_DIGIT_TEMPLATE_PREFIX = "digit/digit_"
@@ -2614,29 +2691,41 @@ def _bond_level_digit_candidates(img: np.ndarray, region: dict) -> tuple[list[di
 
     candidates: list[dict] = []
     for digit, tmpl in refs:
-        match = _match_template_region_multiscale(
-            img,
-            tmpl,
-            region,
-            0.0,
-            scales=BOND_LEVEL_TEMPLATE_SCALES,
-        )
-        if match["score"] < BOND_LEVEL_DIGIT_THRESHOLD:
-            continue
-        if not match.get("region") or float(match["region"]["h"]) < BOND_LEVEL_DIGIT_MIN_HEIGHT:
-            continue
-        candidates.append(
-            {
-                "digit": digit,
-                "score": float(match["score"]),
-                "x": float(match["region"]["x"]),
-                "y": float(match["region"]["y"]),
-                "w": float(match["region"]["w"]),
-                "h": float(match["region"]["h"]),
-                "region": match["region"],
-                "scale": float(match.get("scale", 1.0)),
-            }
-        )
+        pending_regions = [region]
+        while pending_regions:
+            search_region = pending_regions.pop()
+            match = _match_template_region_multiscale(
+                img,
+                tmpl,
+                search_region,
+                BOND_LEVEL_DIGIT_THRESHOLD,
+                scales=BOND_LEVEL_TEMPLATE_SCALES,
+            )
+            if not match["found"]:
+                continue
+            matched_region = match["region"]
+            if float(matched_region["h"]) < BOND_LEVEL_DIGIT_MIN_HEIGHT:
+                continue
+            candidates.append(
+                {
+                    "digit": digit,
+                    "score": float(match["score"]),
+                    "x": float(matched_region["x"]),
+                    "y": float(matched_region["y"]),
+                    "w": float(matched_region["w"]),
+                    "h": float(matched_region["h"]),
+                    "region": matched_region,
+                    "scale": float(match.get("scale", 1.0)),
+                }
+            )
+            # Exclude this glyph and search both sides for repeated digits such as 11.
+            left_width = float(matched_region["x"]) - float(search_region["x"])
+            if left_width > 0:
+                pending_regions.append({**search_region, "w": left_width})
+            right_x = float(matched_region["x"]) + float(matched_region["w"])
+            right_width = float(search_region["x"]) + float(search_region["w"]) - right_x
+            if right_width > 0:
+                pending_regions.append({**search_region, "x": right_x, "w": right_width})
     return candidates, []
 
 
@@ -2683,12 +2772,6 @@ def _servants_json_path() -> Optional[str]:
     env_path = os.environ.get("MASH_CV_SERVANTS_JSON_PATH")
     if env_path and os.path.isfile(env_path):
         return env_path
-    current = os.path.abspath(os.path.dirname(__file__))
-    for _ in range(6):
-        path = os.path.join(current, "src-tauri", "src", "resources", "servants.json")
-        if os.path.isfile(path):
-            return path
-        current = os.path.dirname(current)
     return None
 
 
@@ -2769,7 +2852,15 @@ def _best_servant_match(candidate_text: str, name_field: str) -> dict:
             name = servant.get("nameCNServer")
         if not name:
             continue
-        score = _fuzzy_score(candidate, _bond_normalize_text(str(name)))
+        normalized_name = _bond_normalize_text(str(name))
+        score = _fuzzy_score(candidate, normalized_name)
+        # A substring can also score 1.0. Prefer a complete exact name over
+        # an earlier catalog entry for a shorter servant variant.
+        if candidate == normalized_name:
+            return {
+                "name": str(name), "id": servant.get("id"),
+                "collectionNo": servant.get("collectionNo"), "score": 1.0,
+            }
         if score > float(best["score"]):
             best = {
                 "name": str(name),
@@ -2896,6 +2987,8 @@ def _best_crit_digit_in_region(
     img: np.ndarray,
     region: dict,
     template_refs: list[tuple[int, np.ndarray, Optional[np.ndarray]]],
+    *,
+    glyph_height_ratios: tuple[float, ...] = (),
 ) -> tuple[Optional[int], float]:
     """Best-matching digit (0..9) inside ``region`` and its raw score.
 
@@ -2919,7 +3012,12 @@ def _best_crit_digit_in_region(
     best_digit: Optional[int] = None
     best_score = -1.0
     for digit, tmpl, mask in template_refs:
-        for scale in (1.8, 1.7, 1.6, 1.5, 1.4, 1.3, 1.2, 1.1, 1.0, 0.9, 0.8):
+        scales = (
+            tuple(rh * ratio / tmpl.shape[0] for ratio in glyph_height_ratios)
+            if glyph_height_ratios
+            else (1.8, 1.7, 1.6, 1.5, 1.4, 1.3, 1.2, 1.1, 1.0, 0.9, 0.8)
+        )
+        for scale in scales:
             tw = max(1, int(round(tmpl.shape[1] * scale)))
             th = max(1, int(round(tmpl.shape[0] * scale)))
             if tw > rw or th > rh:
@@ -3013,9 +3111,10 @@ def _read_battle_scene_legacy(
 
     The strip is anchored on the left by the gold ``BATTLE`` label
     (``text_battle_label`` template). Digit glyphs ``digit_0`` .. ``digit_9``
-    are matched in the area to the right of that anchor and split into two
-    integers by the single largest horizontal gap between adjacent kept
-    detections (the slash between ``m`` and ``n``). Returns
+    are matched to the right of that anchor and grouped on either side of
+    the expected slash. Standard 1080p layouts use a fixed pixel band. If
+    partitioning fails, the largest gap between adjacent matches is used.
+    Returns
     ``{"scene": m, "total": n}`` on success or ``{"scene": None,
     "total": None}`` when the anchor misses (e.g. NP overlay) or fewer than
     two digits clear the threshold.
@@ -3090,7 +3189,7 @@ def _read_battle_scene_legacy(
         "h": strip.shape[0] / h,
     }
 
-    cands: list[tuple[int, int, float, int, int, int]] = []
+    cands: list[_BattleDigitMatch] = []
     # (x, digit, score, w, h, y)
     for d in range(10):
         template_key = _available_template_key(f"digit/digit_{d}", f"digit_{d}")
@@ -3124,28 +3223,19 @@ def _read_battle_scene_legacy(
     if not cands:
         return _wrap(None, None, fail="no_digit_candidates")
 
-    # Greedy NMS on x-coordinate: keep the highest-scoring detection first
-    # and drop any later candidate whose centre is within ~half a glyph.
-    cands.sort(key=lambda c: -c[2])
-    kept: list[tuple[int, int, float, int, int, int]] = []
-    for c in cands:
-        if any(abs(c[0] - k[0]) < max(c[3], k[3]) * 0.5 for k in kept):
-            continue
-        kept.append(c)
-
-    # Score-margin filter: real m/n digits in the same frame match at
-    # nearly the same score, so a detection that's measurably worse than
-    # the best one is almost certainly an artefact (label-seam pickup,
-    # adjacent UI element). Drop anything more than
-    # ``BATTLE_DIGIT_SCORE_MARGIN`` below the best surviving score.
-    score_floor = 0.0
-    if kept:
-        best_score = max(k[2] for k in kept)
-        score_floor = best_score - BATTLE_DIGIT_SCORE_MARGIN
-        kept = [k for k in kept if k[2] >= score_floor]
-    diag["scoreFloor"] = float(score_floor)
-
-    kept.sort(key=lambda c: c[0])
+    partitioned = _partition_battle_scene_digits(
+        cands, label_x=rx + ml[0], label_width=label.shape[1], image_size=(w, h)
+    )
+    scene, total, fail = None, None, None
+    if partitioned is not None:
+        kept, split_at = partitioned
+        partition_diag: dict = {}
+        scene, total, fail = _parse_battle_scene_digits(kept, w, partition_diag, split_at)
+        if fail is None:
+            diag.update(partition_diag)
+    if scene is None:
+        kept = _distinct_battle_scene_digits(cands)
+        scene, total, fail = _parse_battle_scene_digits(kept, w, diag)
 
     if debug:
         diag["kept"] = [
@@ -3162,26 +3252,82 @@ def _read_battle_scene_legacy(
             for c in kept
         ]
 
+    return _wrap(scene, total, fail=fail)
+
+
+_BattleDigitMatch = tuple[int, int, float, int, int, int]
+
+
+def _distinct_battle_scene_digits(candidates: list[_BattleDigitMatch]) -> list[_BattleDigitMatch]:
+    # Greedy NMS on x-coordinate: keep the highest-scoring detection first
+    # and drop any later candidate whose centre is within ~half a glyph.
+    kept: list[_BattleDigitMatch] = []
+    for c in sorted(candidates, key=lambda match: -match[2]):
+        if any(abs(c[0] - k[0]) < max(c[3], k[3]) * 0.5 for k in kept):
+            continue
+        kept.append(c)
+
+    kept.sort(key=lambda c: c[0])
+    return kept
+
+
+def _partition_battle_scene_digits(
+    candidates: list[_BattleDigitMatch], *, label_x: int, label_width: int, image_size: tuple[int, int]
+) -> Optional[tuple[list[_BattleDigitMatch], int]]:
+    scale = image_size[0] / 1920
+    # CN and JP share the same pixel band at 1080p. A displaced anchor
+    # or a different frame size uses the band relative to the label instead.
+    reference_label_x = 1181
+    slash_left, slash_right = 1350, 1371
+    if image_size != (1920, 1080) or abs(label_x - reference_label_x) > 1:
+        slash_left = label_x + round((slash_left - reference_label_x) * scale)
+        slash_right = label_x + round((slash_right - reference_label_x) * scale)
+
+    strip_x = label_x + label_width
+    slash_left -= strip_x
+    slash_right -= strip_x
+    # Ignore placements intersecting the slash before suppressing overlaps.
+    left = _distinct_battle_scene_digits([d for d in candidates if d[0] + d[3] <= slash_left])
+    right = _distinct_battle_scene_digits([d for d in candidates if d[0] >= slash_right])
+    if not left or not right:
+        return None
+
+    # Keep the full-strip reader available when the digits sit elsewhere.
+    left_gap = slash_left - (left[-1][0] + left[-1][3])
+    right_gap = right[0][0] - slash_right
+    if max(left_gap, right_gap) > round(18 * scale):
+        return None
+    return left + right, len(left)
+
+
+def _parse_battle_scene_digits(
+    kept: list[_BattleDigitMatch], image_width: int, diag: dict, split_at: Optional[int] = None
+) -> tuple[Optional[int], Optional[int], Optional[str]]:
     if len(kept) < 2:
-        return _wrap(None, None, fail="fewer_than_two_digits")
+        return None, None, "fewer_than_two_digits"
 
     # Split into (m, n) by the largest gap between adjacent kept detections;
     # the gap must exceed half the average glyph width to be considered the
-    # slash separator (otherwise the digits all belong to the same number
-    # and we have no idea where to cut).
+    # slash separator. A seam by the label can create a nearly equal gap
+    # before the first digit. Allow a pixel of rounding at 1080p and compare
+    # the weaker of the two adjacent matches when the gaps are that close.
     avg_w = sum(c[3] for c in kept) / len(kept)
     diag["avgWidth"] = float(avg_w)
-    best_gap = 0.0
-    split_at = -1
-    for i in range(len(kept) - 1):
-        gap = (kept[i + 1][0]) - (kept[i][0] + kept[i][3])
-        if gap > best_gap:
-            best_gap = gap
-            split_at = i + 1
+    gaps = [right[0] - (left[0] + left[3]) for left, right in zip(kept, kept[1:])]
+    if split_at is None:
+        largest_gap = max(gaps)
+        if largest_gap < avg_w * 0.5:
+            diag["bestGap"] = float(max(0, largest_gap))
+            return None, None, "no_separator_gap"
+
+        min_gap = max(avg_w * 0.5, largest_gap - max(1.0, image_width / 1920))
+        split_at = max(
+            (i for i, gap in enumerate(gaps, start=1) if gap >= min_gap),
+            key=lambda i: (min(kept[i - 1][2], kept[i][2]), gaps[i - 1]),
+        )
+    best_gap = gaps[split_at - 1]
     diag["bestGap"] = float(best_gap)
-    diag["splitAt"] = int(split_at) if split_at >= 1 else None
-    if split_at < 1 or best_gap < avg_w * 0.5:
-        return _wrap(None, None, fail="no_separator_gap")
+    diag["splitAt"] = split_at
 
     left_digits = kept[:split_at]
     right_digits = kept[split_at:]
@@ -3224,7 +3370,7 @@ def _read_battle_scene_legacy(
     diag["trimmedRight"] = len(right_digits) - len(trimmed_right)
 
     if not trimmed_left or not trimmed_right:
-        return _wrap(None, None, fail="cohesion_trim_emptied_side")
+        return None, None, "cohesion_trim_emptied_side"
 
     def _digits_value(side: list) -> int:
         return int("".join(str(c[1]) for c in side))
@@ -3232,13 +3378,13 @@ def _read_battle_scene_legacy(
     try:
         total = _digits_value(trimmed_right)
     except ValueError:
-        return _wrap(None, None, fail="parse_error")
+        return None, None, "parse_error"
 
     # Semantic trim: ``BATTLE m/n`` can never have m > n. A narrow
     # ``digit_1`` template can occasionally match a HUD seam immediately
-    # before the real scene digit, close enough to survive both the
-    # score-margin and cohesion filters (observed as ``3/3`` → ``13/3`` on
-    # the JP client). When the parsed scene is impossible, discard leading
+    # before the real scene digit, close enough to survive the cohesion
+    # filter (observed as ``3/3`` → ``13/3`` on the JP client). When the
+    # parsed scene is impossible, discard leading
     # digits from the outer edge of the left cluster until the suffix nearest
     # the slash becomes valid. Legitimate multi-digit readings such as
     # ``10/10`` remain untouched because they already satisfy the range.
@@ -3247,7 +3393,7 @@ def _read_battle_scene_legacy(
             try:
                 scene = _digits_value(trimmed_left)
             except ValueError:
-                return _wrap(None, None, fail="parse_error")
+                return None, None, "parse_error"
             if 1 <= scene <= total:
                 break
             trimmed_left = trimmed_left[1:]
@@ -3256,10 +3402,10 @@ def _read_battle_scene_legacy(
     try:
         scene = _digits_value(trimmed_left)
     except ValueError:
-        return _wrap(None, None, fail="parse_error")
+        return None, None, "parse_error"
     if not (1 <= scene <= total):
-        return _wrap(None, None, fail="invalid_scene_range")
-    return _wrap(scene, total)
+        return None, None, "invalid_scene_range"
+    return scene, total, None
 
 
 def _battle_hud_digit_components(
@@ -3925,6 +4071,8 @@ def _find_command_cards(
     servant_ids: list[int],
     assets_dir: Optional[str],
     face_threshold: float = 0.5,
+    include_critical_chance: bool = True,
+    command_codes: Optional[dict] = None,
 ) -> dict:
     """Identify the suit and (optionally) servant occupying each fixed
     command-card slot.
@@ -3952,6 +4100,7 @@ def _find_command_cards(
     can_identify = bool(servant_ids) and bool(assets_dir) and os.path.isdir(assets_dir)
 
     cards: list[dict] = []
+    pending_faces: list[tuple[dict, tuple[int, int, int, int]]] = []
     for slot, region in enumerate(card_regions):
         slot_px = _slot_to_pixels(region, w, h)
         sx, sy, sw, sh = slot_px
@@ -4002,26 +4151,27 @@ def _find_command_cards(
         face_bbox = _command_card_face_region_bbox(slot_px, w, h, subregion_x_offset)
         record["faceRegion"] = _norm_rect_from_pixels(face_bbox, w, h)
 
-        crit_digit_regions = [
-            _norm_rect_from_pixels(
-                _relative_region_bbox(
-                    slot_px,
-                    digit_rel,
-                    img_w=w,
-                    img_h=h,
-                    pad_y_screen=COMMAND_CARD_Y_WOBBLE_SCREEN,
-                    offset_x_screen=subregion_x_offset,
-                ),
-                w,
-                h,
-            )
-            for digit_rel in COMMAND_CARD_CRIT_DIGIT_REGIONS
-        ]
-        record["critDigitRegions"] = crit_digit_regions
-        crit_value, crit_reads = _read_crit_digits(img, crit_digit_regions)
-        record["critDigitReads"] = crit_reads
-        if crit_value is not None:
-            record["critChance"] = int(crit_value)
+        if include_critical_chance:
+            crit_digit_regions = [
+                _norm_rect_from_pixels(
+                    _relative_region_bbox(
+                        slot_px,
+                        digit_rel,
+                        img_w=w,
+                        img_h=h,
+                        pad_y_screen=COMMAND_CARD_Y_WOBBLE_SCREEN,
+                        offset_x_screen=subregion_x_offset,
+                    ),
+                    w,
+                    h,
+                )
+                for digit_rel in COMMAND_CARD_CRIT_DIGIT_REGIONS
+            ]
+            record["critDigitRegions"] = crit_digit_regions
+            crit_value, crit_reads = _read_crit_digits(img, crit_digit_regions)
+            record["critDigitReads"] = crit_reads
+            if crit_value is not None:
+                record["critChance"] = int(crit_value)
 
         support_tmpl = _get_template(COMMAND_CARD_SUPPORT_ICON_TEMPLATE)
         if support_tmpl is not None:
@@ -4048,17 +4198,73 @@ def _find_command_cards(
         # fallback only needs the slot coordinates. Do not let an unreliable
         # face match block the runner's owner-detection retry loop.
         if can_identify and not record["isStunned"]:
-            ident = _identify_servant_in_slot(
-                gray, slot_px, servant_ids, assets_dir, face_threshold
-            )
-            if ident is not None:
-                record["servantId"] = ident["servantId"]
-                record["ascension"] = ident["ascension"]
-                record["faceScore"] = ident["faceScore"]
-
+            pending_faces.append((record, slot_px))
         cards.append(record)
 
-    return {"cards": cards}
+    def match_slot(slot_px):
+        return _identify_servant_in_slot(gray, slot_px, servant_ids, assets_dir, face_threshold)
+
+    worker_count = min(3, len(pending_faces), os.cpu_count() or 1)
+    slots = [slot_px for _, slot_px in pending_faces]
+    if worker_count > 1:
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            matches = list(executor.map(match_slot, slots))
+    else:
+        matches = [match_slot(slot_px) for slot_px in slots]
+    for (record, _), ident in zip(pending_faces, matches):
+        if ident is not None:
+            record["servantId"] = ident["servantId"]
+            record["ascension"] = ident["ascension"]
+            record["faceScore"] = ident["faceScore"]
+
+    response = {"cards": cards}
+    if command_codes is not None:
+        matches, loaded_ids = match_command_codes(img, card_regions, command_codes)
+        response["loadedCommandCodeIds"] = loaded_ids
+        for card, match in zip(cards, matches):
+            if match is not None:
+                card["commandCode"] = match
+    return response
+
+
+def _command_cards_upright(img: np.ndarray, regions: list[dict]) -> bool:
+    """Detect the long vertical left border of every flipped command card."""
+    gray = cv2.cvtColor(cv2.resize(img, (960, 540), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+    for region in regions:
+        # The left border remains visible under support, seal and stun overlays.
+        # Include slightly inset borders in the upper portrait, away from
+        # the moving suit text.
+        x, y, width, height = _relative_region_bbox(
+            _slot_to_pixels(region, 960, 540),
+            {"x": 30 / 192, "y": 0.27, "w": 24 / 192, "h": 0.27},
+            img_w=960,
+            img_h=540,
+        )
+        strip = gray[y:y + height, x:x + width]
+        if min(strip.shape) < 2:
+            return False
+        edges = (np.abs(cv2.Sobel(strip, cv2.CV_16S, 1, 0)) >= 55).astype(np.uint8)
+        # Give the compressed/antialiased edge a one-pixel horizontal tolerance.
+        edges = cv2.dilate(edges, np.ones((1, 3), dtype=np.uint8))
+        if edges.sum(axis=0).max() < 0.68 * height:
+            return False
+    return bool(regions)
+
+
+def _np_cards_revealing(img: np.ndarray) -> bool:
+    """The bright reveal fills an NP slot before the card gains visible detail."""
+    h, w = img.shape[:2]
+    for region in DEFAULT_NP_CARD_SLOTS:
+        x, y, width, height = _slot_to_pixels(region, w, h)
+        roi = img[y:y + height, x:x + width]
+        if not roi.size or roi.std() < NP_READY_STD_BGR:
+            continue
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        if (gray > 200).mean() >= NP_READY_BRIGHT_MIN:
+            edges = cv2.Canny(gray, NP_CANNY_LOW, NP_CANNY_HIGH)
+            if (edges > 0).mean() < 0.06:
+                return True
+    return False
 
 
 def _child_norm_rect(parent: dict, child: dict) -> dict:
@@ -4115,7 +4321,10 @@ def _np_gauge_hundreds_slot_visible_legacy(img: np.ndarray, region: dict) -> boo
 
     template_refs = _load_crit_digit_templates("digit/digit_", "")
 
-    digit, score = _best_crit_digit_in_region(img, region, template_refs)
+    digit, score = _best_crit_digit_in_region(
+        img, region, template_refs,
+        glyph_height_ratios=NP_GAUGE_HUNDREDS_GLYPH_HEIGHT_RATIOS,
+    )
     return (
         digit is not None
         and 1 <= digit <= 5
@@ -4300,16 +4509,11 @@ def _find_noble_phantasms(
     include_digit_model_debug: bool = False,
     include_sequence_recognition: bool = False,
 ) -> dict:
-    """Report Noble Phantasm readiness for each fixed NP slot.
+    """Measure each fixed NP slot for the runner's chosen readiness rule.
 
-    Readiness is decided by the bright glow cap near the bottom NP gauge:
-    ``npGlowScore >= NP_GAUGE_GLOW_READY_THRESHOLD``. The bottom digit count
-    and legacy upper NP-card texture detector are returned for debugging and
-    future configuration, but neither participates in the current ``ready``
-    flag.
-
-    Returns one record per slot so callers can render every slot in a
-    debug overlay regardless of readiness.
+    The default ``ready`` flag represents the gauge glow. Battle HUD reads
+    also use the full percentage to populate ``gaugeHundredsVisible`` for
+    pre-attack sampling, with fixed-slot recognition as the fallback.
     """
     h, w = img.shape[:2]
     if h == 0 or w == 0 or not np_regions:
@@ -4340,14 +4544,33 @@ def _find_noble_phantasms(
         edge_fracs, std_bgrs, bright_fracs, None
     )
 
+    sequence_mode = _sequence_recognition_mode if include_sequence_recognition else "disabled"
+    sequence_debug = sequence_mode != "disabled" or include_digit_model_debug
+    prefer_sequence = (
+        include_sequence_recognition
+        and sequence_mode == "disabled"
+        and _digit_recognition_mode == "disabled"
+    )
     collect_model_digits = (
         _digit_recognition_mode == "shadow"
-        or (include_sequence_recognition and _sequence_recognition_mode == "shadow")
+        or sequence_mode == "shadow"
         or include_digit_model_debug
     )
-    collect_sequences = (
-        include_sequence_recognition and _sequence_recognition_mode != "disabled"
-    ) or include_digit_model_debug
+    gauge_sequences: list[SequencePrediction] = []
+    if prefer_sequence or sequence_debug:
+        gauge_count = min(len(measurements), len(gauge_regions))
+        try:
+            gauge_sequences = [
+                _predict_sequence_in_region(img, region)
+                for region in BATTLE_SEQUENCE_REGIONS["np_gauge"][:gauge_count]
+            ]
+        except (OSError, ValueError, RuntimeError, cv2.error) as error:
+            if not prefer_sequence or sequence_debug:
+                raise
+            print(
+                f"[mash-cv] NP sequence recognition failed; using fixed digit slots: {error}",
+                file=sys.stderr,
+            )
     slots: list[dict] = []
     shadow_turn_count = (
         _read_turn_count_model_label(img)
@@ -4356,7 +4579,7 @@ def _find_noble_phantasms(
     )
     sequence_turn = (
         _predict_sequence_in_region(img, BATTLE_SEQUENCE_REGIONS["turn_count"][0])
-        if collect_sequences
+        if sequence_debug
         else None
     )
     shadow_gauge_digit_labels: list[list[str]] = []
@@ -4366,66 +4589,59 @@ def _find_noble_phantasms(
         gauge_digit_count: Optional[int] = None
         gauge_hundreds_visible: Optional[bool] = None
         gauge_digit_model_labels: Optional[list[str]] = None
-        gauge_sequence: Optional[SequencePrediction] = None
-        gauge_sequence_usable: Optional[bool] = None
+        gauge_sequence = gauge_sequences[slot] if slot < len(gauge_sequences) else None
+        gauge_candidate = decode_np_gauge(gauge_sequence) if gauge_sequence is not None else None
+        use_sequence = gauge_candidate is not None and (
+            sequence_mode == "enabled" or (prefer_sequence and gauge_candidate.usable)
+        )
         gauge_region = None
         if slot < len(gauge_regions):
             gauge_region = gauge_regions[slot]
-            digit_regions = [
-                _child_norm_rect(gauge_region, digit_region)
-                for digit_region in DEFAULT_NP_GAUGE_DIGIT_SLOT_REGIONS
-            ]
-            gauge_hundreds_visible, prediction, mismatch = (
-                _np_gauge_hundreds_slot_read(img, digit_regions[0])
-            )
-            if collect_model_digits:
-                if prediction is None:
-                    prediction = _predict_digit_in_region(img, digit_regions[0])
-                gauge_digit_model_labels = [
-                    _model_digit_label(prediction),
-                    _model_digit_label(_predict_digit_in_region(img, digit_regions[1])),
-                    _model_digit_label(_predict_digit_in_region(img, digit_regions[2])),
+            if not use_sequence or collect_model_digits:
+                digit_regions = [
+                    _child_norm_rect(gauge_region, digit_region)
+                    for digit_region in DEFAULT_NP_GAUGE_DIGIT_SLOT_REGIONS
                 ]
-                shadow_gauge_digit_labels.append(gauge_digit_model_labels)
-            if mismatch is not None:
-                shadow_mismatches.append(f"槽位{slot + 1}: {mismatch}")
-            gauge_digit_count = _read_np_gauge_digit_count(
-                img,
-                gauge_region,
-                gauge_hundreds_visible,
-            )
-            if collect_sequences and slot < len(BATTLE_SEQUENCE_REGIONS["np_gauge"]):
-                gauge_sequence = _predict_sequence_in_region(
-                    img, BATTLE_SEQUENCE_REGIONS["np_gauge"][slot]
+                gauge_hundreds_visible, prediction, mismatch = (
+                    _np_gauge_hundreds_slot_read(img, digit_regions[0])
                 )
-                gauge_candidate = decode_np_gauge(gauge_sequence)
-                gauge_sequence_usable = gauge_candidate.usable
-                if include_sequence_recognition and _sequence_recognition_mode == "shadow":
-                    comparison = compare_np_sequence(
-                        gauge_digit_model_labels,
-                        gauge_hundreds_visible,
-                        gauge_candidate,
+                if collect_model_digits:
+                    if prediction is None:
+                        prediction = _predict_digit_in_region(img, digit_regions[0])
+                    gauge_digit_model_labels = [
+                        _model_digit_label(prediction),
+                        _model_digit_label(_predict_digit_in_region(img, digit_regions[1])),
+                        _model_digit_label(_predict_digit_in_region(img, digit_regions[2])),
+                    ]
+                    shadow_gauge_digit_labels.append(gauge_digit_model_labels)
+                if mismatch is not None:
+                    shadow_mismatches.append(f"槽位{slot + 1}: {mismatch}")
+
+            if use_sequence:
+                gauge_hundreds_visible = gauge_candidate.hundreds_visible
+                gauge_digit_count = gauge_candidate.digit_count
+            else:
+                gauge_digit_count = _read_np_gauge_digit_count(
+                    img, gauge_region, gauge_hundreds_visible,
+                )
+
+            if sequence_mode == "shadow" and gauge_candidate is not None:
+                comparison = compare_np_sequence(
+                    gauge_digit_model_labels, gauge_hundreds_visible, gauge_candidate,
+                )
+                if comparison.mismatch_kind == "full":
+                    shadow_mismatches.append(
+                        f"槽位{slot + 1}: CNN-CTC 影子模式不一致：宝具完整数字 "
+                        f"单字={comparison.single_value}，序列={gauge_candidate.value or '未识别'} "
+                        f"(置信度={gauge_sequence.confidence:.3f})"
                     )
-                    if comparison.mismatch_kind == "full":
-                        shadow_mismatches.append(
-                            f"槽位{slot + 1}: CNN-CTC 影子模式不一致：宝具完整数字 "
-                            f"单字={comparison.single_value}，序列={gauge_candidate.value or '未识别'} "
-                            f"(置信度={gauge_sequence.confidence:.3f})"
-                        )
-                    elif comparison.mismatch_kind == "hundreds":
-                        shadow_mismatches.append(
-                            f"槽位{slot + 1}: CNN-CTC 影子模式不一致：宝具百位 "
-                            f"现有={gauge_hundreds_visible}，序列={gauge_candidate.hundreds_visible} "
-                            f"(原始={gauge_sequence.value or '未识别'}, "
-                            f"置信度={gauge_sequence.confidence:.3f})"
-                        )
-                elif include_sequence_recognition and _sequence_recognition_mode == "enabled":
-                    gauge_hundreds_visible = select_recognition(
-                        gauge_hundreds_visible,
-                        gauge_candidate.hundreds_visible,
-                        _sequence_recognition_mode,
-                    ).value
-                    gauge_digit_count = gauge_candidate.digit_count
+                elif comparison.mismatch_kind == "hundreds":
+                    shadow_mismatches.append(
+                        f"槽位{slot + 1}: CNN-CTC 影子模式不一致：宝具百位 "
+                        f"现有={gauge_hundreds_visible}，序列={gauge_candidate.hundreds_visible} "
+                        f"(原始={gauge_sequence.value or '未识别'}, "
+                        f"置信度={gauge_sequence.confidence:.3f})"
+                    )
         glow_region = _np_gauge_glow_region(gauge_region) if gauge_region else None
         glow_score = (
             _np_gauge_glow_score(img, glow_region)
@@ -4457,7 +4673,7 @@ def _find_noble_phantasms(
             "turnCountModelLabel": shadow_turn_count,
             "gaugeSequenceValue": gauge_sequence.value if gauge_sequence else None,
             "gaugeSequenceConfidence": gauge_sequence.confidence if gauge_sequence else None,
-            "gaugeSequenceAccepted": gauge_sequence_usable,
+            "gaugeSequenceAccepted": gauge_candidate.usable if gauge_candidate is not None else None,
             "turnSequenceValue": sequence_turn.value if sequence_turn else None,
             "turnSequenceConfidence": sequence_turn.confidence if sequence_turn else None,
             "turnSequenceAccepted": sequence_turn.accepted if sequence_turn else None,
@@ -4472,7 +4688,7 @@ def _find_noble_phantasms(
             shadow_turn_count or "未识别",
             shadow_gauge_digit_labels,
         )
-        if collect_sequences:
+        if gauge_sequences:
             sequence_summary = "；".join(
                 f"宝具{slot['slot'] + 1}={slot['gaugeSequenceValue'] or '未识别'}"
                 f"({slot['gaugeSequenceConfidence'] or 0.0:.3f}"
@@ -4509,7 +4725,7 @@ _current_server: str = "JP"
 
 
 def _set_server(server: str) -> dict:
-    """REPL handler for ``{"cmd":"set_server","server":"JP"|"CN"}``.
+    """REPL handler for ``{"cmd":"set_server","server":"JP"|"CN"|"TW"}``.
 
     Normalizes the value, drops the cached OCR engine so the next
     ``find_supports`` rebuilds against the matching rec model, and
@@ -4520,7 +4736,7 @@ def _set_server(server: str) -> dict:
     """
     global _current_server, _ocr_engine
     requested = (server or "").strip().upper()
-    resolved = requested if requested in ("JP", "CN") else "JP"
+    resolved = requested if requested in ("JP", "CN", "TW") else "JP"
     changed = resolved != _current_server
     _current_server = resolved
     if changed:
@@ -4713,7 +4929,7 @@ def _ocr_region(img: np.ndarray, region: dict, *, scale: float = 1.0) -> dict:
         return {
             "fragments": [],
             "fullText": "",
-            "error": "rapidocr_onnxruntime not available",
+            "error": "RapidOCR not available",
         }
 
     scale = max(1.0, float(scale))
@@ -4788,12 +5004,70 @@ def _support_trim_text_right(crop: np.ndarray) -> np.ndarray:
     return crop[:, :trimmed_width]
 
 
+def _support_text_panel_position(
+    img: np.ndarray, anchor_y: float
+) -> tuple[float, float] | None:
+    """Find the top of the blue panel and choose the left edge for its strips."""
+    h, w = img.shape[:2]
+    if img.ndim != 3:
+        return None
+
+    y0 = max(0, round((anchor_y + SUPPORT_TEXT_PANEL_SEARCH_TOP_DY) * h))
+    min_height = max(1, round(SUPPORT_TEXT_PANEL_MIN_BLUE_HEIGHT * h))
+    y1 = min(h, round((anchor_y + SUPPORT_TEXT_PANEL_SEARCH_BOTTOM_DY) * h) + min_height)
+    x0, x1 = (round(fraction * w) for fraction in SUPPORT_TEXT_PANEL_PROBE_X)
+    probe = img[y0:y1, x0:x1]
+    if probe.shape[0] < min_height or probe.shape[1] == 0:
+        return None
+
+    # The right side of the panel has room outside most names and lies to
+    # the left of the skill icons. Require a continuous band of blue rows.
+    blue = probe[:, :, 0].astype(np.int16) - probe[:, :, 2] >= 30
+    blue_rows = np.mean(blue, axis=1) >= 0.8
+    runs = np.convolve(
+        blue_rows.astype(np.int16), np.ones(min_height, dtype=np.int16), mode="valid"
+    )
+    panel_starts = np.flatnonzero(runs == min_height)
+    if not panel_starts.size:
+        return None
+
+    top = y0 + int(panel_starts[0])
+    # On a Grand row this strip crosses the panel's left bevel, next to the
+    # CE thumbnails. Ordinary rows have solid blue here and start text earlier.
+    edge_x = round(SUPPORT_GRAND_TEXT_X * w)
+    edge_w = max(1, round(0.004 * w))
+    bevel = img[top + min_height // 3 : top + min_height, edge_x : edge_x + edge_w]
+    solid_blue = bevel.size > 0 and (
+        np.median(bevel[:, :, 0].astype(np.int16) - bevel[:, :, 2]) >= 60
+    )
+    return top / h, SUPPORT_TEXT_X if solid_blue else SUPPORT_GRAND_TEXT_X
+
+
+def _support_row_text_regions(panel_top: float, text_x: float) -> tuple[dict, dict]:
+    return (
+        {
+            "x": text_x,
+            "y": panel_top + SUPPORT_ROW_NAME_REGION_DY,
+            "w": SUPPORT_ROW_NAME_REGION_RIGHT - text_x,
+            "h": SUPPORT_ROW_NAME_REGION_H,
+        },
+        {
+            "x": text_x,
+            "y": panel_top + SUPPORT_ROW_NP_REGION_DY,
+            "w": SUPPORT_ROW_NP_REGION_RIGHT - text_x,
+            "h": SUPPORT_ROW_NP_REGION_H,
+        },
+    )
+
+
 def _support_recognize_anchor_rows(
     img: np.ndarray,
     ocr: Any,
     confirm_anchors: list[dict],
+    text_panels: list[tuple[float, float] | None],
     *,
     crop_origin: tuple[int, int],
+    list_bottom: int,
 ) -> list[tuple[list[list[float]], str, float]]:
     """Recognize support name/NP strips projected from row-button anchors.
 
@@ -4814,8 +5088,20 @@ def _support_recognize_anchor_rows(
         return []
 
     jobs: list[tuple[np.ndarray, tuple[int, int, int, int]]] = []
-    for anchor in confirm_anchors:
+    for anchor, panel in zip(confirm_anchors, text_panels, strict=True):
         anchor_y = float(anchor.get("y", 0.0))
+        if panel is None:
+            earliest_np_bottom = (
+                anchor_y + SUPPORT_TEXT_PANEL_SEARCH_TOP_DY
+                + SUPPORT_ROW_NP_REGION_DY + SUPPORT_ROW_NP_REGION_H
+            )
+            if round(earliest_np_bottom * h) > list_bottom:
+                # Even the highest plausible panel would be cut off here.
+                continue
+            return []
+        name_region, np_region = _support_row_text_regions(*panel)
+        if round((name_region["y"] + name_region["h"]) * h) > list_bottom:
+            continue
         regions = (
             (
                 {
@@ -4826,24 +5112,8 @@ def _support_recognize_anchor_rows(
                 },
                 False,
             ),
-            (
-                {
-                    "x": SUPPORT_ROW_NAME_REGION_X,
-                    "y": anchor_y + SUPPORT_ROW_NAME_REGION_DY,
-                    "w": SUPPORT_ROW_NAME_REGION_W,
-                    "h": SUPPORT_ROW_NAME_REGION_H,
-                },
-                True,
-            ),
-            (
-                {
-                    "x": SUPPORT_ROW_NP_REGION_X,
-                    "y": anchor_y + SUPPORT_ROW_NP_REGION_DY,
-                    "w": SUPPORT_ROW_NP_REGION_W,
-                    "h": SUPPORT_ROW_NP_REGION_H,
-                },
-                True,
-            ),
+            (name_region, True),
+            (np_region, True),
         )
         for region, trim_text_right in regions:
             x0 = max(0, min(w, int(round(float(region["x"]) * w))))
@@ -4855,14 +5125,8 @@ def _support_recognize_anchor_rows(
                     int(round((float(region["x"]) + float(region["w"])) * w)),
                 ),
             )
-            y1 = max(
-                y0,
-                min(
-                    h,
-                    int(round((float(region["y"]) + float(region["h"])) * h)),
-                ),
-            )
-            if x1 <= x0 or y1 <= y0:
+            y1 = round((float(region["y"]) + float(region["h"])) * h)
+            if x1 <= x0 or y1 <= y0 or y1 > list_bottom:
                 continue
             text_crop = img[y0:y1, x0:x1]
             if text_crop.size == 0:
@@ -4981,20 +5245,20 @@ def _find_supports(
         "confirmButtonAnchors": [],
         # Whether at least one Grand servant ("冠位从者") row is
         # currently visible — derived by probing the fixed-offset
-        # ribbon position next to each detected confirm-button anchor.
+        # craft-essence icon next to each detected confirm-button anchor.
         # ``None`` when the active server bundle doesn't ship the
-        # ribbon template (callers fall back to scroll-bar-end).
+        # icon template (callers fall back to scroll-bar-end).
         "isGrandSectionVisible": None,
-        # Per-anchor ribbon match scores aligned 1-1 with
+        # Per-anchor craft-essence icon match scores aligned 1-1 with
         # ``confirmButtonAnchors``. Each entry is the
         # TM_CCOEFF_NORMED max within that anchor's badge ROI, or
         # ``None`` when the ROI clipped past the frame edge / the
         # template is unavailable. Compare against
-        # ``SUPPORT_GRAND_BADGE_MATCH_THRESHOLD`` (currently 0.65) to
+        # ``SUPPORT_GRAND_BADGE_MATCH_THRESHOLD`` (currently 0.80) to
         # classify each row independently — the aggregate
         # ``isGrandSectionVisible`` is just ``any(score >= threshold)``
         # and loses the per-row breakdown the debug overlay needs.
-        "grandRibbonAnchorScores": [],
+        "grandIconAnchorScores": [],
         **_support_diagnostics_meta(),
     }
     if h == 0 or w == 0:
@@ -5017,7 +5281,7 @@ def _find_supports(
     diag["isGrandSectionVisible"] = _support_grand_section_visible_from_scores(
         grand_scores
     )
-    diag["grandRibbonAnchorScores"] = grand_scores or []
+    diag["grandIconAnchorScores"] = grand_scores or []
 
     rx = max(0, int(round(list_region["x"] * w)))
     ry = max(0, int(round(list_region["y"] * h)))
@@ -5032,7 +5296,7 @@ def _find_supports(
         return {
             "supports": [],
             "diagnostics": diag,
-            "error": "rapidocr_onnxruntime not available",
+            "error": "RapidOCR not available",
         }
 
     used_anchor_row_ocr = False
@@ -5041,13 +5305,20 @@ def _find_supports(
         # bundles or unusual layouts. Preserve the proven whole-list detector
         # as a correctness fallback instead of turning those pages into an
         # unconditional miss.
+        text_panels = [None] * len(confirm_anchors)
         raw, _ = _support_full_list_ocr(ocr, crop)
     else:
+        text_panels = [
+            _support_text_panel_position(img, float(anchor["y"]))
+            for anchor in confirm_anchors
+        ]
         raw = _support_recognize_anchor_rows(
             img,
             ocr,
             confirm_anchors,
+            text_panels,
             crop_origin=(rx, ry),
+            list_bottom=ry + rh,
         )
         used_anchor_row_ocr = bool(raw)
         if not raw:
@@ -5078,9 +5349,7 @@ def _find_supports(
                 expected_names,
                 excluded_names,
                 require_np_match,
-                False,
-                True,
-                match_any_servant,
+                _force_full_list_ocr=True,
             )
         return result
 
@@ -5180,10 +5449,13 @@ def _find_supports(
         # without applying a servant-name or NP-name filter; the runner can
         # then use the equipped CE as the sole selection requirement.
         rows: list[dict] = []
-        for anchor in confirm_anchors:
+        for anchor, panel in zip(confirm_anchors, text_panels, strict=True):
             anchor_y = float(anchor.get("y", 0.0))
-            name_center = anchor_y + SUPPORT_ROW_NAME_REGION_DY + SUPPORT_ROW_NAME_REGION_H / 2.0
-            np_center = anchor_y + SUPPORT_ROW_NP_REGION_DY + SUPPORT_ROW_NP_REGION_H / 2.0
+            if panel is None:
+                panel = (anchor_y + SUPPORT_TEXT_PANEL_DEFAULT_TOP_DY, SUPPORT_TEXT_X)
+            default_name, default_np = _support_row_text_regions(*panel)
+            name_center = default_name["y"] + default_name["h"] / 2.0
+            np_center = default_np["y"] + default_np["h"] / 2.0
             name_fragment = min(
                 fragments,
                 key=lambda item: abs(
@@ -5213,22 +5485,12 @@ def _find_supports(
             name_region = (
                 name_fragment["region"]
                 if name_fragment is not None
-                else {
-                    "x": SUPPORT_ROW_NAME_REGION_X,
-                    "y": anchor_y + SUPPORT_ROW_NAME_REGION_DY,
-                    "w": SUPPORT_ROW_NAME_REGION_W,
-                    "h": SUPPORT_ROW_NAME_REGION_H,
-                }
+                else default_name
             )
             np_region = (
                 np_fragment["region"]
                 if np_fragment is not None
-                else {
-                    "x": SUPPORT_ROW_NP_REGION_X,
-                    "y": anchor_y + SUPPORT_ROW_NP_REGION_DY,
-                    "w": SUPPORT_ROW_NP_REGION_W,
-                    "h": SUPPORT_ROW_NP_REGION_H,
-                }
+                else default_np
             )
             y0 = min(float(name_region["y"]), float(np_region["y"]))
             y1 = max(
@@ -5255,7 +5517,7 @@ def _find_supports(
         _support_attach_score_anchors(img, rows, confirm_anchors)
         if include_support_details:
             _support_add_details(img, rows, fragments)
-        return fallback_to_full_list({"supports": rows, "diagnostics": diag})
+        return {"supports": rows, "diagnostics": diag}
 
     # Name-only fallback. We synthesize one row per above-threshold name
     # candidate (expanded horizontally to the full list region) instead
@@ -5402,11 +5664,11 @@ def _support_parse_np_level_text(text: str) -> Optional[int]:
     m = re.search(r"等级\s*([1-5])", normalized)
     if not m:
         # JP renders NP levels as ``Lv.5``. Whole-list OCR may lose the
-        # narrow ``v`` or punctuation, so accept the observed ``LV5`` /
-        # ``L5`` variants as long as the level is the final digit in the
-        # fragment (apart from decorations such as the NP-strength arrow).
+        # narrow ``v``, read it as ``y``, or turn the dot into a comma.
+        # Accept those observed variants while requiring a level prefix
+        # and a final single digit (apart from NP-strength decorations).
         m = re.search(
-            r"L(?:V)?\s*\.?\s*([1-5])(?=\D*$)",
+            r"L\s*(?:[VY]\s*)?[.,]?\s*([1-5])(?=\D*$)",
             normalized,
             flags=re.IGNORECASE,
         )
@@ -5429,7 +5691,8 @@ def _support_parse_servant_level_text(text: str) -> Optional[int]:
         flags=re.IGNORECASE,
     )
     if not match:
-        match = re.search(r"\b(\d{1,3})\s*/\s*\d{1,3}\b", normalized)
+        # Chinese labels and digits are both word characters, so use digit boundaries.
+        match = re.search(r"(?<!\d)(\d{1,3})\s*/\s*\d{1,3}(?!\d)", normalized)
     if not match:
         match = re.fullmatch(r"\s*(\d{1,3})\s*", normalized)
     if not match:
@@ -5818,54 +6081,27 @@ def _support_find_row_anchors(img: np.ndarray) -> list[dict]:
 def _support_grand_badge_scores_per_anchor(
     img: np.ndarray, button_anchors: list[dict]
 ) -> list[Optional[float]]:
-    """Per-anchor "冠位从者" ribbon match scores, aligned 1-1 with
-    ``button_anchors``.
+    """Per-row scores for the Grand layout's red craft-essence icon.
 
-    All declared ribbon templates are required. Returns a list with
-    one entry per anchor:
-
-    - ``float`` (max TM_CCOEFF_NORMED score across all ribbon
-      variants within the per-anchor ROI) when the probe ran.
-      Compare against ``SUPPORT_GRAND_BADGE_MATCH_THRESHOLD`` to
-      classify the row.
-    - ``None`` when every variant's ROI for that anchor clipped past
-      the frame edge — happens to the first/last visible row when
-      only a sliver is on screen. Distinguishing "couldn't probe"
-      from "probed and missed" lets the debug overlay grey those
-      rows out instead of colouring them as misses.
-
-    Multiple ribbon variants ship for the same badge (plain text and
-    a bright gold-with-flourish version that decorates highlighted
-    Grand rows). All variants occupy the same on-screen rectangle,
-    so the function probes each row once and keeps the best score
-    across variants — meaning a row that matches *either* art style
-    flips to a hit.
-
-    The templates ship at one reference resolution (currently
-    2560×1440 CN) but scrcpy streams at whatever max-size the device
-    negotiated — typically 1920×1080. To stay resolution-independent
-    we resize each variant to the expected normalized badge size
-    (``SUPPORT_GRAND_BADGE_W`` × ``SUPPORT_GRAND_BADGE_H``) in *this
-    frame's* pixel grid before matching. See ``AGENTS.md``.
+    Project a small search ROI from each confirm-button anchor, resize
+    the shared template to the current frame's normalized icon size,
+    and return its best TM_CCOEFF_NORMED score. A float is a completed
+    probe; None means the ROI is too clipped to fit the template.
+    Only this fixed row position can establish Grand visibility; a
+    matching icon elsewhere on the screen is not sufficient.
     """
     h, w = img.shape[:2]
     scores: list[Optional[float]] = [None] * len(button_anchors)
     if h == 0 or w == 0 or not button_anchors:
         return scores
-    variants = [_get_template(name) for name in SUPPORT_GRAND_BADGE_TEMPLATES]
+    template = _get_template(SUPPORT_GRAND_BADGE_TEMPLATE)
     target_tw = max(1, int(round(SUPPORT_GRAND_BADGE_W * w)))
     target_th = max(1, int(round(SUPPORT_GRAND_BADGE_H * h)))
     if target_tw <= 1 or target_th <= 1:
         return scores
-    # INTER_AREA is the cheapest downscaler that preserves the
-    # ribbon's gold-text edges (which is what TM_CCOEFF_NORMED keys
-    # on). Upscaling would happen only on absurdly large captures
-    # (≥3840 wide) where the cv stream is already non-standard, so
-    # the same kernel is fine for both directions.
-    scaled_variants = [
-        cv2.resize(t, (target_tw, target_th), interpolation=cv2.INTER_AREA)
-        for t in variants
-    ]
+    scaled_template = cv2.resize(
+        template, (target_tw, target_th), interpolation=cv2.INTER_AREA
+    )
     pad_x_px = int(round(SUPPORT_GRAND_BADGE_ROI_PAD_X * w))
     pad_y_px = int(round(SUPPORT_GRAND_BADGE_ROI_PAD_Y * h))
     for i, anchor in enumerate(button_anchors):
@@ -5893,17 +6129,8 @@ def _support_grand_badge_scores_per_anchor(
         # a type-mismatch assert.
         if roi.ndim == 3:
             roi = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-        # Match each ribbon variant against the same ROI and keep
-        # the best score — the bright-gold "highlighted" art and the
-        # plain text art are mutually exclusive per row, so taking
-        # max() is exactly what we want for the per-row classifier.
-        best: Optional[float] = None
-        for tmpl in scaled_variants:
-            result = cv2.matchTemplate(roi, tmpl, cv2.TM_CCOEFF_NORMED)
-            score = float(result.max())
-            if best is None or score > best:
-                best = score
-        scores[i] = best
+        result = cv2.matchTemplate(roi, scaled_template, cv2.TM_CCOEFF_NORMED)
+        scores[i] = float(result.max())
     return scores
 
 
@@ -6419,16 +6646,22 @@ CE_GRAND_BOND_TEMPLATE = "shared/icon_grand_bond_ce"
 CE_GRAND_BOND_NP_TEMPLATE = "shared/icon_grand_bond_ce_np"
 CE_DECORATION_ICON_THRESHOLD = 0.70
 
-# Event bonus badges sit over the lower-left corner of the support CE strip.
-# A full-strip CCOEFF match can drop just below threshold even when the
-# correct CE is visible (for example 0.66 / 0.70). Keep the conservative
-# threshold for the full strip, but require higher scores from the smaller
-# occlusion-safe crops because less artwork means higher false-positive risk.
+# Partial artwork crops provide a fallback for additional occlusion. They
+# still require the full artwork's sanity gate so a small similar patch
+# cannot match a different CE by itself.
 CE_OCCLUSION_CENTER_LEFT_CROP_PX = 26
 CE_OCCLUSION_CENTER_RIGHT_CROP_PX = 30
 CE_OCCLUSION_TOP_RIGHT_LEFT_CROP_PX = 26
 CE_OCCLUSION_TOP_RIGHT_BOTTOM_CROP_PX = 22
 CE_OCCLUSION_SAFE_MIN_FULL_SCORE = 0.60
+# Ordinary CE strips carry an event badge / bonus text at bottom-left and
+# the MLB star at bottom-right. Ignore only those corners in the full
+# artwork check, keeping about 75% of the picture for the sanity gate.
+# Fractions are relative to the resized template, independent of frame size.
+CE_FULL_ARTWORK_OCCLUSIONS = (
+    {"x": 0.0, "y": 0.60, "w": 0.40, "h": 0.40},
+    {"x": 0.82, "y": 0.50, "w": 0.18, "h": 0.50},
+)
 
 # In Grand Saber rows the bond / bondNp slot renders the CE artwork at the
 # asset's native ~2.2:1 aspect ratio centered inside the wider 3.45:1 slot
@@ -6438,12 +6671,9 @@ CE_OCCLUSION_SAFE_MIN_FULL_SCORE = 0.60
 # artwork search drives ``cv2.matchTemplate`` against bright outliers that
 # don't exist in ``card_ce.png`` and the correlation collapses to ~0.05
 # even when the asset and the on-screen thumbnail come from the same
-# source image. ``_verify_support_ce`` therefore tries this inset artwork
-# search when bond / bondNp mode is active. Some Grand-link rows already
-# align with the full slot, so bond mode scores both the inset and full
-# artwork regions and keeps the higher score. Icon checks still fan out
-# from the original (wider) region so the decoration overlays remain
-# inside their search windows.
+# source image. Bond mode searches the inset using both a smaller template
+# for narrow thumbnails and a crop at the original scale for full-width
+# thumbnails. Icon checks use the original slot so they can see the overlays.
 BOND_CE_ARTWORK_INSET_FRAC = 0.18
 
 # Even after the inset, the bond CE artwork match runs over a narrower
@@ -6509,6 +6739,19 @@ def _load_ce_template(
     return gray
 
 
+def _ce_full_artwork_mask(tmpl: np.ndarray) -> np.ndarray:
+    """Exclude UI decorations without dropping the full-width artwork context."""
+    h, w = tmpl.shape[:2]
+    mask = np.full((h, w), 255, dtype=np.uint8)
+    for region in CE_FULL_ARTWORK_OCCLUSIONS:
+        x0 = int(round(region["x"] * w))
+        y0 = int(round(region["y"] * h))
+        x1 = int(round((region["x"] + region["w"]) * w))
+        y1 = int(round((region["y"] + region["h"]) * h))
+        mask[y0:y1, x0:x1] = 0
+    return mask
+
+
 def _ce_artwork_match_templates(tmpl: np.ndarray) -> list[tuple[str, np.ndarray]]:
     """Return full and occlusion-safe CE artwork templates.
 
@@ -6562,10 +6805,10 @@ def _verify_support_ce(
 ) -> dict:
     """Score a row's CE icon against ``template_path``.
 
-    ``region`` is the absolute search window (typically the row rect with
-    ``SUPPORT_CE_OFFSET_IN_ROW`` applied on the Rust side). We crop the
-    region in grayscale, resize the template to the crop's width, and
-    take ``max(matchTemplate)`` with ``TM_CCOEFF_NORMED``.
+    ``region`` is the absolute search window projected from a row anchor.
+    Match grayscale artwork at the frame's icon scale, masking ordinary
+    full-template corners occupied by UI decorations. Bond slots retain
+    their separate inset/full artwork geometry.
 
     Returns ``{"score": float, "passed": bool}``. An empty crop yields
     ``score=0.0, passed=False``. An unreadable template raises
@@ -6587,12 +6830,9 @@ def _verify_support_ce(
     # correlation collapses (~0.05 even when the asset and the on-screen
     # thumbnail come from the same source image — see
     # ``src-tauri/assets/ces/1972/card_ce.png`` vs Iori's slot 1). For
-    # bond rows we therefore also try an inset artwork-search rect on each
-    # side so the search box matches the asset's aspect ratio. Other Grand
-    # link rows already align with the full slot; scoring both regions and
-    # taking the max keeps both layouts working. Icon checks below still
-    # receive the *original* (wider) ``region`` so the decoration overlays
-    # remain inside their search windows.
+    # bond rows we also search an inset artwork box that excludes these
+    # margins. Some Grand-link rows render artwork across the whole slot,
+    # so the inset must also be checked at the full-slot template scale.
     if bond_mode_active:
         inset_artwork_region = {
             "x": float(region["x"]) + float(region["w"]) * BOND_CE_ARTWORK_INSET_FRAC,
@@ -6600,9 +6840,13 @@ def _verify_support_ce(
             "w": float(region["w"]) * (1.0 - 2.0 * BOND_CE_ARTWORK_INSET_FRAC),
             "h": float(region["h"]),
         }
-        artwork_regions = [inset_artwork_region, region]
+        artwork_regions = [
+            ("inset_scaled", inset_artwork_region),
+            ("full", region),
+            ("inset", inset_artwork_region),
+        ]
     else:
-        artwork_regions = [region]
+        artwork_regions = [("full", region)]
 
     # Resize the template to match the on-screen icon's pixel size in the
     # **full** screenshot (not the crop), since the crop is sliced at
@@ -6623,15 +6867,11 @@ def _verify_support_ce(
     )
 
     artwork_checks: list[dict] = []
-    best_score: float | None = None
-    best_threshold = effective_base_threshold
-    best_margin: float | None = None
-    best_check_index: int | None = None
     last_error = "empty crop"
-    for artwork_region_index, artwork_region in enumerate(artwork_regions):
-        region_kind = (
-            "inset" if bond_mode_active and artwork_region_index == 0 else "full"
-        )
+    complete_artwork_scores: dict[str, float] = {}
+    effective_full_gate_threshold = float(full_gate_threshold)
+    artwork_templates = _ce_artwork_match_templates(tmpl)
+    for region_kind, artwork_region in artwork_regions:
         rx = max(0, int(round(float(artwork_region["x"]) * w)))
         ry = max(0, int(round(float(artwork_region["y"]) * h)))
         rw = max(1, min(int(round(float(artwork_region["w"]) * w)), w - rx))
@@ -6644,7 +6884,21 @@ def _verify_support_ce(
             cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
         )
 
-        for variant, base_tmpl in _ce_artwork_match_templates(tmpl):
+        region_templates = artwork_templates
+        if region_kind == "inset":
+            # Trim the same horizontal margins from the template as from the
+            # search box. Matching can still slide by the original slot's
+            # extra pixels, and the artwork keeps its rendered scale.
+            full_x = max(0, int(round(float(region["x"]) * w)))
+            full_w = max(1, min(int(round(float(region["w"]) * w)), w - full_x))
+            left = rx - full_x
+            right = full_x + full_w - (rx + rw)
+            end = tmpl.shape[1] - right
+            if left < 0 or right < 0 or end - left < 8:
+                continue
+            region_templates = [("center", tmpl[:, left:end])]
+
+        for variant, base_tmpl in region_templates:
             attempt_tmpl = base_tmpl
             attempt_threshold = effective_base_threshold
 
@@ -6652,7 +6906,7 @@ def _verify_support_ce(
             # SUPPORT_CE_OFFSET_IN_ROW), shrink the template proportionally so
             # matchTemplate can still run instead of failing outright. The score
             # will be lower in that case, surfacing the bad calibration.
-            if (
+            if region_kind != "inset" and (
                 attempt_tmpl.shape[0] > crop_gray.shape[0]
                 or attempt_tmpl.shape[1] > crop_gray.shape[1]
             ):
@@ -6684,11 +6938,22 @@ def _verify_support_ce(
                 )
                 continue
 
-            res = cv2.matchTemplate(crop_gray, attempt_tmpl, cv2.TM_CCOEFF_NORMED)
+            if variant == "full" and not bond_mode_active:
+                res = cv2.matchTemplate(
+                    crop_gray,
+                    attempt_tmpl,
+                    cv2.TM_CCOEFF_NORMED,
+                    mask=_ce_full_artwork_mask(attempt_tmpl),
+                )
+                # A constant masked patch has no defined correlation. OpenCV
+                # can return NaN/inf there; it must never become a match.
+                res = np.where(np.isfinite(res), res, -1.0)
+            else:
+                res = cv2.matchTemplate(crop_gray, attempt_tmpl, cv2.TM_CCOEFF_NORMED)
             _, max_val, _, _ = cv2.minMaxLoc(res)
             score_candidate = float(max_val)
-            margin = score_candidate - attempt_threshold
-            check_index = len(artwork_checks)
+            if variant == "full":
+                complete_artwork_scores[region_kind] = score_candidate
             artwork_checks.append(
                 {
                     "variant": variant,
@@ -6699,13 +6964,28 @@ def _verify_support_ce(
                     "selected": False,
                 }
             )
-            if best_margin is None or margin > best_margin:
-                best_score = score_candidate
-                best_threshold = attempt_threshold
-                best_margin = margin
-                best_check_index = check_index
+    selected_check = None
+    full_gate_score = 0.0
+    full_gate_passed = False
+    for check in artwork_checks:
+        if "error" in check:
+            continue
+        is_inset = check["regionKind"] == "inset"
+        # The unscaled inset is part of the full-width artwork. Other
+        # partial templates use the complete artwork at their own scale.
+        gate_region = "full" if is_inset else check["regionKind"]
+        gate_score = complete_artwork_scores.get(gate_region, 0.0)
+        gate_passed = (
+            check["variant"] == "full" or gate_score >= effective_full_gate_threshold
+        )
+        if is_inset and not gate_passed:
+            continue
+        if selected_check is None or check["score"] > selected_check["score"]:
+            selected_check = check
+            full_gate_score = gate_score
+            full_gate_passed = gate_passed
 
-    if best_score is None:
+    if selected_check is None:
         return {
             "score": 0.0,
             "passed": False,
@@ -6714,31 +6994,11 @@ def _verify_support_ce(
             "artworkChecks": artwork_checks,
         }
 
-    score = best_score
-    if best_check_index is not None:
-        artwork_checks[best_check_index]["selected"] = True
-    selected_check = (
-        artwork_checks[best_check_index] if best_check_index is not None else None
-    )
+    score = selected_check["score"]
+    selected_check["selected"] = True
     icon_checks: list[dict] = []
-    effective_threshold = best_threshold
-    full_gate_passed = True
-    full_gate_score = score
-    effective_full_gate_threshold = float(full_gate_threshold)
-    if selected_check is not None and selected_check.get("variant") != "full":
-        selected_region_kind = selected_check.get("regionKind")
-        selected_full_score = next(
-            (
-                float(check["score"])
-                for check in artwork_checks
-                if check.get("variant") == "full"
-                and check.get("regionKind") == selected_region_kind
-            ),
-            0.0,
-        )
-        full_gate_score = selected_full_score
-        full_gate_passed = selected_full_score >= effective_full_gate_threshold
-    ce_passed = score >= effective_threshold and full_gate_passed
+    effective_threshold = selected_check["threshold"]
+    ce_passed = selected_check["passed"] and full_gate_passed
 
     if mlb_required:
         icon_checks.append(
@@ -6977,6 +7237,50 @@ def _load_frame(cmd: dict) -> tuple[Optional[np.ndarray], Optional[str]]:
     return frame, None
 
 
+def _load_command_card_frame(cmd: dict, regions: list[dict]) -> tuple[Optional[np.ndarray], Optional[str]]:
+    if cmd.get("imagePath") or not cmd.get("awaitCardPresentation") or stream is None:
+        return _load_frame(cmd)
+    frame, info = stream.get_latest_snapshot()
+    if frame is None or info is None:
+        return _load_frame(cmd)
+
+    deadline = time.monotonic() + CARD_PRESENTATION_TIMEOUT
+    upright_ms = None
+    while True:
+        if _command_cards_upright(frame, regions):
+            decoded_ms = info["decodedAtMs"]
+            if upright_ms is None:
+                upright_ms = decoded_ms
+            after_upright_ms = decoded_ms - upright_ms
+            if after_upright_ms >= NP_CARD_REVEAL_GRACE_MS and (
+                after_upright_ms >= NP_REVEAL_MAX_MS or not _np_cards_revealing(frame)
+            ):
+                return frame, None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        newer, new_info = stream.wait_for_new_snapshot(info["frameId"], remaining)
+        if newer is None or new_info is None:
+            break
+        frame, info = newer, new_info
+
+    # Special overlays or a paused stream can hide a card border. Leave actual
+    # presence/ownership checks and recovery to the existing selection loop.
+    print("[mash-cv] card presentation wait timed out; using latest frame", file=sys.stderr)
+    return frame, None
+
+
+def _stream_retry_allowed(req_id) -> bool:
+    # Rust holds the transport lock and answers this continuation before any
+    # other request can reach the REPL.
+    _reply(req_id, {"retryReady": True})
+    try:
+        decision = json.loads(sys.stdin.readline())
+    except json.JSONDecodeError:
+        return False
+    return isinstance(decision, dict) and decision.get("id") == req_id and decision.get("retry") is True
+
+
 def _start_stream(cmd: dict) -> dict:
     global stream
 
@@ -6996,7 +7300,7 @@ def _start_stream(cmd: dict) -> dict:
         stream = None
 
     try:
-        from mash_cv.stream import ScrcpyStream
+        from mash_cv.stream_startup import start_with_retry
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": f"failed to import stream module: {exc}"}
 
@@ -7006,7 +7310,7 @@ def _start_stream(cmd: dict) -> dict:
     max_fps = int(cmd.get("maxFps", 0))
     display_id = int(cmd.get("displayId", 0))
 
-    new_stream = ScrcpyStream(
+    stream_options = dict(
         adb_path=adb_path,
         jar_path=jar_path,
         serial=serial,
@@ -7015,28 +7319,27 @@ def _start_stream(cmd: dict) -> dict:
         max_fps=max_fps,
         display_id=display_id,
     )
+    req_id = cmd.get("id")
+    retry_allowed = None
+    if cmd.get("confirmRetry") is True and type(req_id) is int:
+        retry_allowed = lambda: _stream_retry_allowed(req_id)
+    stream, result = start_with_retry(
+        stream_options, cmd.get("control") is True, float(cmd.get("warmupSeconds", 15.0)),
+        cmd.get("emulatorName"), cmd.get("mashVersion"), retry_allowed,
+    )
+    return result
+
+
+def _scrcpy_touch(cmd: dict) -> dict:
+    if stream is None:
+        return {"ok": False, "error": "stream not started"}
     try:
-        width, height = new_stream.start()
-    except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "error": f"failed to start stream: {exc}"}
-
-    # Wait for the first decoded frame. Scrcpy on BlueStacks / the bundled
-    # sidecar can take several seconds to warm up the H.264 pipeline before
-    # the first NAL unit arrives; returning from start_stream before then
-    # means the very next CV call sees "no frame yet" and fails.
-    warmup = float(cmd.get("warmupSeconds", 15.0))
-    if new_stream.wait_for_frame(timeout=warmup) is None:
-        try:
-            new_stream.stop()
-        except Exception:  # noqa: BLE001
-            pass
-        return {
-            "ok": False,
-            "error": f"stream started but no frame arrived within {warmup:.0f}s",
-        }
-
-    stream = new_stream
-    return {"ok": True, "width": width, "height": height, "displayId": display_id}
+        stream.send_touch(cmd)
+    except (ValueError, RuntimeError, OSError) as exc:
+        # Rejected input must not tear down the shared video/recognition process.
+        # Do not replay: a socket failure may have delivered part of the gesture.
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True}
 
 
 def _stop_stream() -> dict:
@@ -7044,11 +7347,11 @@ def _stop_stream() -> dict:
     recognition_diagnostics.reset()
     if stream is None:
         return {"ok": True, "running": False}
+    stopped, stream = stream, None
     try:
-        stream.stop()
+        stopped.stop()
     except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "error": str(exc)}
-    stream = None
+        return {"ok": False, "running": False, "error": str(exc)}
     return {"ok": True, "running": False}
 
 
@@ -7215,6 +7518,8 @@ def _main_repl() -> None:
                 _reply(req_id, _set_sequence_recognition_mode(str(cmd.get("mode", ""))))
             elif action == "start_stream":
                 _reply(req_id, _start_stream(cmd))
+            elif action == "scrcpy_touch":
+                _reply(req_id, _scrcpy_touch(cmd))
             elif action == "stop_stream":
                 _reply(req_id, _stop_stream())
             elif action == "release_ocr":
@@ -7283,6 +7588,12 @@ def _main_repl() -> None:
                     )
                 else:
                     _reply(req_id, _find_rank_up_quest_rows(img))
+            elif action == "find_interlude_rows":
+                img, err = _load_frame(cmd)
+                if img is None:
+                    _reply(req_id, {"error": err})
+                else:
+                    _reply(req_id, _find_interlude_rows(img, cmd["screen"]))
             elif action == "read_region_luma":
                 img, err = _load_frame(cmd)
                 if img is None:
@@ -7350,13 +7661,11 @@ def _main_repl() -> None:
                         ),
                     )
             elif action == "find_command_cards":
-                img, err = _load_frame(cmd)
+                regions = cmd.get("cardRegions") or list(DEFAULT_COMMAND_CARD_SLOTS)
+                img, err = _load_command_card_frame(cmd, regions)
                 if img is None:
                     _reply(req_id, {"cards": [], "error": err})
                 else:
-                    regions = cmd.get("cardRegions")
-                    if not regions:
-                        regions = list(DEFAULT_COMMAND_CARD_SLOTS)
                     _reply(
                         req_id,
                         _find_command_cards(
@@ -7365,6 +7674,8 @@ def _main_repl() -> None:
                             [int(s) for s in cmd.get("servantIds", []) if s is not None],
                             cmd.get("assetsDir"),
                             float(cmd.get("faceThreshold", 0.5)),
+                            bool(cmd.get("includeCriticalChance", True)),
+                            cmd.get("commandCodes"),
                         ),
                     )
             elif action == "find_noble_phantasms":
@@ -7456,6 +7767,34 @@ def _main_repl() -> None:
                             min_score=float(cmd.get("minScore", LEVEL_DIGIT_MIN_SCORE)),
                         ),
                     )
+            elif action == "verify_team_slots":
+                from mash_cv.team_verification import verify_team_slots
+                img, err = _load_frame(cmd)
+                if img is None:
+                    _reply(req_id, {"error": err})
+                else:
+                    _reply(req_id, verify_team_slots(img, cmd.get("targets", [])))
+            elif action == "recognize_owned_grand_ce":
+                from mash_cv.owned_grand_ce import EMPTY_SLOT_NAMES, recognize_owned_grand_ce
+                img, err = _load_frame(cmd)
+                if img is None:
+                    _reply(req_id, {"error": err})
+                else:
+                    slots = cmd.get("slots")
+                    empty_templates = None
+                    if slots is not None:
+                        empty_templates = []
+                        for name in EMPTY_SLOT_NAMES:
+                            try:
+                                empty_templates.append(_get_template(f"team_grand_ce/{name}"))
+                            except TemplateLoadError:
+                                empty_templates.append(None)
+                    _reply(req_id, recognize_owned_grand_ce(
+                        img, slots,
+                        _get_template("team_grand_ce/title"),
+                        _get_template("shared/button_dialog"),
+                        empty_templates,
+                    ))
             elif action == "verify_support_ce":
                 img, err = _load_frame(cmd)
                 if img is None:

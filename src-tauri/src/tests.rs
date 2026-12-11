@@ -1,8 +1,5 @@
 use super::*;
-use crate::runner::{
-    ApRecoveryItem, ApRecoveryLimits, AP_RECOVERY_CONFIRM_TEMPLATE,
-    SKILL_SELECTION_CLOSE_BUTTON_TEMPLATE,
-};
+use crate::runner::{ApRecoveryItem, ApRecoveryLimits, SKILL_SELECTION_CLOSE_BUTTON_TEMPLATE};
 use std::collections::HashSet;
 use std::io::Cursor;
 use std::str::FromStr;
@@ -42,8 +39,10 @@ fn tauri_bundle_resources_cover_template_subdirectories() {
         );
     }
     assert!(
-        resources.contains("src/resources/servants.json"),
-        "missing Tauri bundle resource for sidecar-readable servants.json"
+        !resources
+            .iter()
+            .any(|path| path.starts_with("src/resources/")),
+        "catalog summaries must come from the installed resource pack"
     );
     assert!(
         resources.contains("resources/images/*"),
@@ -104,10 +103,7 @@ fn shared_template_references_resolve_to_bundled_files() {
             .unwrap();
     let mut keys = HashSet::new();
     collect_shared_template_keys(&config, &mut keys);
-    keys.extend([
-        SKILL_SELECTION_CLOSE_BUTTON_TEMPLATE.to_string(),
-        AP_RECOVERY_CONFIRM_TEMPLATE.to_string(),
-    ]);
+    keys.extend([SKILL_SELECTION_CLOSE_BUTTON_TEMPLATE.to_string()]);
 
     for key in keys {
         let relative = key
@@ -390,6 +386,10 @@ fn migrate_legacy_app_data_allows_empty_current_scaffolding() {
     let current = tmp.path().join("com.xiaotongx.mash");
     fs::create_dir_all(&current).unwrap();
     fs::create_dir_all(current.join("assets")).unwrap();
+    let _startup_lock = crate::storage::open_lock_file(&current.join(crate::profiles::STARTUP_LOCK_FILE)).unwrap();
+    let _instance_lock = crate::storage::open_lock_file(
+        &current.join(crate::profiles::instance::APPLICATION_INSTANCE_DIR).join("instance.lock"),
+    ).unwrap();
     fs::create_dir_all(legacy.join("runtime")).unwrap();
     fs::write(legacy.join("projects.json"), b"[]").unwrap();
 
@@ -671,6 +671,7 @@ fn portrait_preferences_prioritize_global_selection_and_sort_numerically() {
 
 #[test]
 fn portrait_preferences_are_limited_to_the_servant_variant_collection() {
+    let catalog_servants = servants_data().unwrap();
     let tmp = tempfile::tempdir().unwrap();
     for id in [1, 2, 3, 4, 4_000_130] {
         fs::write(
@@ -680,7 +681,7 @@ fn portrait_preferences_are_limited_to_the_servant_variant_collection() {
         .unwrap();
         fs::write(tmp.path().join(format!("face_servant_{id}.png")), b"face").unwrap();
     }
-    let olga = servants_data()
+    let olga = catalog_servants
         .iter()
         .find(|servant| servant.variant_key == "444:1")
         .unwrap();
@@ -704,7 +705,7 @@ fn portrait_preferences_are_limited_to_the_servant_variant_collection() {
         .unwrap()
         .file_name()
         .unwrap(),
-        "narrow_servant_4000130.png"
+        "narrow_servant_1.png"
     );
     assert_eq!(
         pick_face_for_ids_with_preferences_in(
@@ -801,6 +802,178 @@ fn config_export_package_contains_selected_projects_and_scenes() {
     assert_eq!(package.configs[0].project.id, "project-2");
     assert!(package.configs[0].battle_scenes.is_empty());
     assert_eq!(package.configs[0].advanced_battle_scenes.len(), 1);
+}
+
+#[test]
+fn config_export_selected_across_groups_round_trips_through_import_preview() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let projects = vec![
+        test_project("project-1", "第一套", false),
+        test_project("project-2", "第二套", false),
+        test_project("project-3", "第三套", true),
+    ];
+    write_projects_to_path(&root.join("projects.json"), &projects).unwrap();
+    write_project_catalog_to_path(
+        &root.join("project_catalog.json"),
+        &ProjectCatalog {
+            schema_version: 1,
+            groups: vec![
+                ProjectGroup {
+                    id: "weekly".into(),
+                    name: "周回".into(),
+                    project_ids: vec!["project-1".into(), "project-2".into()],
+                },
+                ProjectGroup {
+                    id: "event".into(),
+                    name: "活动".into(),
+                    project_ids: vec!["project-3".into()],
+                },
+            ],
+            ungrouped_project_ids: Vec::new(),
+        },
+    )
+    .unwrap();
+    write_battle_scenes_to_root(root, "project-1", &[test_battle_scene("battle-1")]).unwrap();
+    write_advanced_battle_scenes_to_root(root, "project-3", &[test_advanced_scene("advanced-1")])
+        .unwrap();
+
+    let package = export_package_for_project_ids(
+        root,
+        &[String::from("project-1"), String::from("project-3")],
+    )
+    .unwrap();
+    let archive_path = root.join("selected.mashconfig.zip");
+    write_config_package_zip(&package, &archive_path).unwrap();
+
+    let preview = preview_config_import_from_path(root, &archive_path).unwrap();
+
+    assert_eq!(package.configs.len(), 2);
+    assert_eq!(
+        package
+            .configs
+            .iter()
+            .map(|config| config.project.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["project-1", "project-3"]
+    );
+    assert_eq!(preview.valid_configs.len(), 2);
+    assert_eq!(
+        preview
+            .valid_configs
+            .iter()
+            .map(|config| config.source_name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["第一套", "第三套"]
+    );
+    assert_eq!(preview.valid_configs[0].battle_scene_count, 1);
+    assert_eq!(preview.valid_configs[1].advanced_battle_scene_count, 1);
+}
+
+#[test]
+fn exportable_config_sections_follow_saved_group_and_team_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let projects = vec![
+        test_project("project-1", "第一套", false),
+        test_project("project-2", "第二套", true),
+        test_project("project-3", "第三套", false),
+        test_project("project-4", "第四套", false),
+    ];
+    write_projects_to_path(&root.join("projects.json"), &projects).unwrap();
+    write_project_catalog_to_path(
+        &root.join("project_catalog.json"),
+        &ProjectCatalog {
+            schema_version: 1,
+            groups: vec![
+                ProjectGroup {
+                    id: "weekly".into(),
+                    name: "周回".into(),
+                    project_ids: vec!["project-2".into(), "project-1".into()],
+                },
+                ProjectGroup {
+                    id: "event".into(),
+                    name: "活动".into(),
+                    project_ids: vec!["project-3".into()],
+                },
+            ],
+            ungrouped_project_ids: vec!["project-4".into()],
+        },
+    )
+    .unwrap();
+
+    let exportable = exportable_configs_from_root(root).unwrap();
+
+    assert_eq!(exportable.catalog_warning, None);
+    assert_eq!(
+        exportable
+            .sections
+            .iter()
+            .map(|section| (section.group_id.as_deref(), section.name.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            (None, "未分组"),
+            (Some("weekly"), "周回"),
+            (Some("event"), "活动"),
+        ]
+    );
+    assert_eq!(
+        exportable.sections[0]
+            .configs
+            .iter()
+            .map(|config| config.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["project-4"]
+    );
+    assert_eq!(
+        exportable.sections[1]
+            .configs
+            .iter()
+            .map(|config| config.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["project-2", "project-1"]
+    );
+}
+
+#[test]
+fn exportable_config_sections_fallback_to_ungrouped_when_catalog_is_missing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_projects_to_path(
+        &root.join("projects.json"),
+        &[test_project("project-1", "第一套", false)],
+    )
+    .unwrap();
+
+    let exportable = exportable_configs_from_root(root).unwrap();
+
+    assert_eq!(exportable.catalog_warning, None);
+    assert!(exportable.sections[0].group_id.is_none());
+    assert_eq!(exportable.sections[0].configs[0].id, "project-1");
+}
+
+#[test]
+fn exportable_config_sections_warn_and_fallback_when_catalog_is_unreadable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_projects_to_path(
+        &root.join("projects.json"),
+        &[test_project("project-1", "第一套", false)],
+    )
+    .unwrap();
+    let catalog_path = root.join("project_catalog.json");
+    fs::write(&catalog_path, "{not valid json").unwrap();
+
+    let exportable = exportable_configs_from_root(root).unwrap();
+
+    assert!(exportable
+        .catalog_warning
+        .as_deref()
+        .unwrap()
+        .contains("队伍分组读取失败"));
+    assert!(exportable.sections[0].group_id.is_none());
+    assert_eq!(exportable.sections[0].configs[0].id, "project-1");
+    assert_eq!(fs::read_to_string(catalog_path).unwrap(), "{not valid json");
 }
 
 #[test]
@@ -1248,6 +1421,22 @@ fn project_grand_class_round_trips_as_camel_case() {
 }
 
 #[test]
+fn archer_and_caster_projects_round_trip() {
+    for (class, wire) in [
+        (GrandClass::Archer, "archer"),
+        (GrandClass::Caster, "caster"),
+    ] {
+        let project = new_project("Grand".into(), true, class);
+        let serialized = serde_json::to_value(&project).unwrap();
+        assert_eq!(serialized["grandClass"], wire);
+
+        let restored: Project = serde_json::from_value(serialized).unwrap();
+        assert!(restored.advanced_mode);
+        assert_eq!(restored.grand_class, class);
+    }
+}
+
+#[test]
 fn lancer_project_roles_round_trip_and_normalize_single_before_aoe() {
     let mut project = new_project("Lancer".to_string(), true, GrandClass::Lancer);
     project.slots[0].servant_id = Some(10);
@@ -1448,6 +1637,7 @@ fn effective_recognition_settings_inherit_global_without_project_override() {
         enable_extra_class_filter: false,
         support_full_list_ocr_fallback: true,
         unknown_screen_timeout_count: 120,
+        ap_recovery_confirm_wait_ms: 1_500,
         auto_friend_request: false,
     };
 
@@ -1464,6 +1654,7 @@ fn effective_recognition_settings_inherit_global_without_project_override() {
     assert!(!effective.enable_extra_class_filter);
     assert!(effective.support_full_list_ocr_fallback);
     assert_eq!(effective.unknown_screen_timeout_count, 120);
+    assert_eq!(effective.ap_recovery_confirm_wait_ms, 1_500);
     assert_eq!(
         effective.noble_phantasm_detection_mode,
         commands::settings::NoblePhantasmDetectionMode::Card
@@ -1485,6 +1676,7 @@ fn effective_recognition_settings_use_project_override() {
         enable_extra_class_filter: false,
         support_full_list_ocr_fallback: true,
         unknown_screen_timeout_count: 120,
+        ap_recovery_confirm_wait_ms: 1_500,
         auto_friend_request: false,
     };
     let project = ProjectRecognitionSettings {
@@ -1510,6 +1702,7 @@ fn effective_recognition_settings_use_project_override() {
     assert!(effective.enable_extra_class_filter);
     assert!(effective.support_full_list_ocr_fallback);
     assert_eq!(effective.unknown_screen_timeout_count, 120);
+    assert_eq!(effective.ap_recovery_confirm_wait_ms, 1_500);
     assert_eq!(
         effective.noble_phantasm_detection_mode,
         commands::settings::NoblePhantasmDetectionMode::Gauge
@@ -1744,23 +1937,21 @@ fn pick_portrait_in_returns_none_when_only_face_and_card_files_present() {
 }
 
 #[test]
-fn pick_portrait_in_picks_highest_ascension_stage() {
-    // With multiple `narrow_servant_<n>.png` siblings, the resolver
-    // must hand back the lexicographically-largest filename — which
-    // for the single-digit ascension scheme used by the Atlas dump
-    // is also the highest stage (i.e. the final-ascension full art).
+fn pick_portrait_in_picks_first_numeric_stage() {
     let tmp = tempfile::tempdir().unwrap();
     for name in [
         "narrow_servant_3.png",
         "narrow_servant_4.png",
         "narrow_servant_1.png",
+        "narrow_servant_10.png",
+        "narrow_servant_invalid.png",
     ] {
         fs::write(tmp.path().join(name), b"").unwrap();
     }
     let picked = pick_portrait_in(tmp.path()).expect("expected a match");
     assert_eq!(
         picked.file_name().and_then(|n| n.to_str()),
-        Some("narrow_servant_4.png")
+        Some("narrow_servant_1.png")
     );
 }
 
@@ -1779,7 +1970,7 @@ fn pick_portrait_by_id_in_prefers_exact_variant_asset() {
 }
 
 #[test]
-fn pick_face_in_picks_highest_ascension_stage() {
+fn pick_face_in_picks_first_numeric_stage() {
     let tmp = tempfile::tempdir().unwrap();
     for name in [
         "face_servant_1.png",
@@ -1791,7 +1982,7 @@ fn pick_face_in_picks_highest_ascension_stage() {
     let picked = pick_face_in(tmp.path()).expect("expected a face match");
     assert_eq!(
         picked.file_name().and_then(|n| n.to_str()),
-        Some("face_servant_4.png")
+        Some("face_servant_1.png")
     );
 }
 
@@ -1848,8 +2039,12 @@ fn build_zip_with_options(entries: &[(&str, &[u8], Option<u32>)]) -> Vec<u8> {
             let options = unix_permissions.map_or(SimpleFileOptions::default(), |mode| {
                 SimpleFileOptions::default().unix_permissions(mode)
             });
-            writer.start_file(name, options).unwrap();
-            writer.write_all(contents).unwrap();
+            if name.ends_with('/') {
+                writer.add_directory(*name, options).unwrap();
+            } else {
+                writer.start_file(name, options).unwrap();
+                writer.write_all(contents).unwrap();
+            }
         }
         writer.finish().unwrap();
     }
@@ -1864,6 +2059,7 @@ fn import_asset_bundle_from_zip_path_accepts_assets_wrapper() {
         &zip_path,
         build_zip(&[
             ("assets/assets-version.json", br#"{"version":2}"#),
+            ("assets/servants/1/", b""),
             ("assets/servants/1/narrow_servant_4.png", b"portrait"),
             ("assets/ces/2/card_ce.png", b"ce"),
         ]),
@@ -2201,11 +2397,21 @@ fn build_assets_remote_manifest(latest: u32, patches: &str) -> AssetsRemoteManif
 #[test]
 fn assets_app_manifest_parses_target_version_and_latest_url() {
     let manifest = parse_assets_app_manifest(ASSETS_MANIFEST_JSON).unwrap();
-    assert_eq!(manifest.assets_version, 14);
+    assert_eq!(manifest.assets_version, 24);
     assert_eq!(
         manifest.latest_url,
         "https://mash.xiaotongx.com/mash/assets/latest.json"
     );
+}
+
+#[test]
+fn assets_app_manifest_allows_manual_patch_to_target_version() {
+    let manifest = parse_assets_app_manifest(ASSETS_MANIFEST_JSON).unwrap();
+    assert!(manifest
+        .manual_import
+        .patches
+        .iter()
+        .any(|patch| patch.from == 23 && patch.to == manifest.assets_version));
 }
 
 #[test]
@@ -2856,8 +3062,23 @@ fn first_np_name_prefers_server_cn_then_cn_then_legacy_name() {
 }
 
 #[test]
+fn servants_data_preserves_atlas_id_without_changing_wire_identity() {
+    let catalog_servants = servants_data().unwrap();
+    let servant = catalog_servants
+        .iter()
+        .find(|servant| servant.id == 2)
+        .unwrap();
+    assert_eq!(servant.atlas_id, 100100);
+    let wire = serde_json::to_value(servant).unwrap();
+    assert_eq!(wire["id"], 2);
+    assert!(wire.get("atlasId").is_none());
+    assert!(wire.get("atlas_id").is_none());
+}
+
+#[test]
 fn servants_data_expands_variants_with_last_cn_np_and_face_id() {
-    let mash_variants: Vec<&ServantInfo> = servants_data().iter().filter(|s| s.id == 1).collect();
+    let catalog_servants = servants_data().unwrap();
+    let mash_variants: Vec<&ServantInfo> = catalog_servants.iter().filter(|s| s.id == 1).collect();
     assert_eq!(mash_variants.len(), 3);
     assert_eq!(mash_variants[0].variant_key, "1:1");
     assert_eq!(mash_variants[0].face_id, Some(800170));
@@ -2874,7 +3095,9 @@ fn servants_data_expands_variants_with_last_cn_np_and_face_id() {
 
 #[test]
 fn servants_data_uses_variant_face_id_to_select_overwrite_name() {
-    let olga_variants: Vec<&ServantInfo> = servants_data().iter().filter(|s| s.id == 444).collect();
+    let catalog_servants = servants_data().unwrap();
+    let olga_variants: Vec<&ServantInfo> =
+        catalog_servants.iter().filter(|s| s.id == 444).collect();
     assert_eq!(olga_variants.len(), 2);
 
     assert_eq!(olga_variants[0].variant_key, "444:1");
@@ -2890,11 +3113,12 @@ fn servants_data_uses_variant_face_id_to_select_overwrite_name() {
 
 #[test]
 fn servants_data_includes_latest_cn_catalog_updates() {
-    let indra = servants_data().iter().find(|s| s.id == 442).unwrap();
+    let catalog_servants = servants_data().unwrap();
+    let indra = catalog_servants.iter().find(|s| s.id == 442).unwrap();
     assert_eq!(indra.name_cn, "因陀罗");
     assert_eq!(indra.noble_phantasm_name.as_deref(), Some("神之雷"));
 
-    let ascalaphus = servants_data().iter().find(|s| s.id == 471).unwrap();
+    let ascalaphus = catalog_servants.iter().find(|s| s.id == 471).unwrap();
     assert_eq!(ascalaphus.name_jp, "アスカラポス＝アケローン");
     assert_eq!(
         ascalaphus.noble_phantasm_name.as_deref(),
@@ -2904,7 +3128,7 @@ fn servants_data_includes_latest_cn_catalog_updates() {
 
 #[test]
 fn selectable_servants_use_catalog_type_and_group_playable_beasts() {
-    let servants = selectable_servants_data();
+    let servants = selectable_servants_data().unwrap();
 
     for id in [83, 149, 151, 152, 168, 240, 333, 411, 412, 436, 443, 460] {
         assert!(
@@ -2969,14 +3193,14 @@ fn pick_ce_card_in_returns_path_when_file_exists() {
 
 #[test]
 fn craft_essences_data_parses_and_has_unique_ids() {
-    let ces = craft_essences_data();
+    let ces = craft_essences_data().unwrap();
     assert!(
         !ces.is_empty(),
-        "bundled craft_essences.json parsed to an empty list"
+        "fixture craft_essences.json parsed to an empty list"
     );
 
     let mut seen: HashSet<u32> = HashSet::with_capacity(ces.len());
-    for ce in ces {
+    for ce in ces.iter() {
         assert!(!ce.name.is_empty(), "CE id {} has an empty name", ce.id);
         assert!(
             seen.insert(ce.id),
@@ -2988,7 +3212,7 @@ fn craft_essences_data_parses_and_has_unique_ids() {
 
 #[test]
 fn craft_essences_data_uses_collection_no_and_cn_names() {
-    let ces = craft_essences_data();
+    let ces = craft_essences_data().unwrap();
     let ce_2234 = ces.iter().find(|ce| ce.id == 2234).unwrap();
     let ce_2235 = ces.iter().find(|ce| ce.id == 2235).unwrap();
     let ce_2236 = ces.iter().find(|ce| ce.id == 2236).unwrap();
@@ -3012,7 +3236,7 @@ fn craft_essences_data_uses_collection_no_and_cn_names() {
 
 #[test]
 fn craft_essences_data_exposes_rarity_and_picker_categories() {
-    let ces = craft_essences_data();
+    let ces = craft_essences_data().unwrap();
     let ce = |id| ces.iter().find(|ce| ce.id == id).unwrap();
 
     assert_eq!(ce(1).rarity, 1);
@@ -3032,8 +3256,8 @@ fn craft_essences_data_is_memoized_via_oncelock() {
     // OnceLock-backed `&'static [CraftEssenceInfo]` should hand back
     // the exact same slice on repeated calls (same pointer + len).
     // If somebody refactors away the cache, this catches it.
-    let a = craft_essences_data();
-    let b = craft_essences_data();
+    let a = craft_essences_data().unwrap();
+    let b = craft_essences_data().unwrap();
     assert_eq!(a.as_ptr(), b.as_ptr());
     assert_eq!(a.len(), b.len());
 }
@@ -3098,10 +3322,10 @@ fn normalize_jp_key_strips_whitespace_and_nfkc_folds() {
 #[test]
 fn servant_jp_to_cn_index_maps_known_servant_name() {
     // Servant 2 = Altria Pendragon — the row exists in the
-    // bundled mooncell `servants.json` with both `name_jp` and
-    // `name_cn` populated, so the index must produce the CN
+    // catalog fixture with both JP and CN names populated,
+    // so the index must produce the CN
     // string.
-    let idx = servant_jp_to_cn_index();
+    let idx = servant_jp_to_cn_index().unwrap();
     assert_eq!(
         idx.get(&normalize_jp_key("アルトリア・ペンドラゴン"))
             .map(|s| s.as_str()),
@@ -3111,7 +3335,7 @@ fn servant_jp_to_cn_index_maps_known_servant_name() {
 
 #[test]
 fn servant_jp_to_cn_index_prefers_cn_server_alias() {
-    let idx = servant_jp_to_cn_index();
+    let idx = servant_jp_to_cn_index().unwrap();
     assert_eq!(
         idx.get(&normalize_jp_key("メドゥーサ")).map(|s| s.as_str()),
         Some("歌果")
@@ -3120,7 +3344,8 @@ fn servant_jp_to_cn_index_prefers_cn_server_alias() {
 
 #[test]
 fn servants_data_exposes_overwrite_servant_names() {
-    let jinako = servants_data().iter().find(|s| s.id == 244).unwrap();
+    let catalog_servants = servants_data().unwrap();
+    let jinako = catalog_servants.iter().find(|s| s.id == 244).unwrap();
     assert_eq!(jinako.name_cn, "吉娜可·加里吉利");
     assert!(jinako
         .over_write_servant_names
@@ -3299,8 +3524,9 @@ fn applying_variant_candidates_scopes_or_inherits_np_names() {
 
 #[test]
 fn same_name_sibling_variants_have_distinct_np_candidates() {
+    let catalog_servants = servants_data().unwrap();
     for server in [Server::Cn, Server::Jp] {
-        let servants = servants_data();
+        let servants = &catalog_servants;
         for (index, left) in servants.iter().enumerate() {
             for right in servants.iter().skip(index + 1) {
                 if left.id != right.id {
@@ -3358,7 +3584,7 @@ fn servant_variant_name_candidates_reject_mismatched_variant_key() {
 
 #[test]
 fn servant_id_cn_index_keeps_same_jp_names_distinct() {
-    let idx = servant_id_to_cn_index();
+    let idx = servant_id_to_cn_index().unwrap();
     assert_eq!(idx.get(&23).map(|s| s.as_str()), Some("歌果"));
     assert_eq!(idx.get(&384).map(|s| s.as_str()), Some("美杜莎"));
     assert_eq!(localize_servant_name_by_id(384, "メドゥーサ"), "美杜莎");
@@ -3369,7 +3595,7 @@ fn np_index_handles_both_shapes() {
     // Servant 1 uses the dict-of-variants `noble_phantasms`
     // shape; servant 2 uses the flat-list shape. Both must be
     // discoverable by the same builder.
-    let idx = np_jp_to_cn_index();
+    let idx = np_jp_to_cn_index().unwrap();
     // Dict-of-variants entry from servant 1 (variant "初始").
     assert_eq!(
         idx.get(&normalize_jp_key("いまは遙か理想の城"))
@@ -3382,14 +3608,11 @@ fn np_index_handles_both_shapes() {
             .map(|s| s.as_str()),
         Some("誓约胜利之剑"),
     );
-    // Sanity: index contains a non-trivial number of entries —
-    // catches an outright build error in the parser.
-    assert!(idx.len() > 100, "NP index too small: {}", idx.len());
 }
 
 #[test]
 fn np_index_prefers_cn_server_alias_and_keeps_jp_equal_cn() {
-    let idx = np_jp_to_cn_index();
+    let idx = np_jp_to_cn_index().unwrap();
     assert_eq!(
         idx.get(&normalize_jp_key("始皇帝")).map(|s| s.as_str()),
         Some("祖政")
@@ -3409,7 +3632,7 @@ fn np_index_dedupes_repeated_jp_names() {
     // `insert()`, the second translation would silently overwrite
     // the first, which is harmless here but a footgun for cases
     // where the two CN translations actually disagree.
-    let idx = np_jp_to_cn_index();
+    let idx = np_jp_to_cn_index().unwrap();
     let key = normalize_jp_key("約束された勝利の剣");
     assert!(idx.contains_key(&key));
 }
@@ -3736,6 +3959,7 @@ fn advanced_battle_scene_round_trips_rule_groups_and_actions() {
             servant_id: None,
             servant_is_support: false,
             skill: Some("skill_1".into()),
+            skill_form_id: None,
             skill_selection: None,
             target: None,
             target_member_id: None,
@@ -3745,6 +3969,7 @@ fn advanced_battle_scene_round_trips_rule_groups_and_actions() {
         turns: vec![
             AdvancedBattleTurn {
                 id: "turn_1".into(),
+                grand_card_strategy: None,
                 actions: vec![Action::Equipment {
                     id: "eq_start".into(),
                     skill: Some("skill_2".into()),
@@ -3757,6 +3982,7 @@ fn advanced_battle_scene_round_trips_rule_groups_and_actions() {
             },
             AdvancedBattleTurn {
                 id: "turn_2".into(),
+                grand_card_strategy: None,
                 actions: Vec::new(),
             },
         ],
@@ -3793,6 +4019,7 @@ fn advanced_battle_scene_round_trips_rule_groups_and_actions() {
                     servant_id: None,
                     servant_is_support: false,
                     skill: Some("skill_1".into()),
+                    skill_form_id: None,
                     skill_selection: None,
                     target: None,
                     target_member_id: None,
@@ -3848,4 +4075,35 @@ fn advanced_battle_scene_defaults_missing_enemy_target_to_none() {
 
     assert!(scene.enemy_target.is_none());
     assert!(scene.turns.is_empty());
+}
+
+#[test]
+fn project_support_class_filter_modes_round_trip_and_default_legacy_projects() {
+    let old_project: Project = serde_json::from_value(serde_json::json!({
+        "id": "legacy", "name": "legacy", "recognitionSettings": { "stopOnFiveStarCeDrop": true }
+    }))
+    .unwrap();
+    assert_eq!(
+        old_project
+            .recognition_settings
+            .unwrap()
+            .support_class_filter_mode
+            .unwrap_or_default(),
+        SupportClassFilterMode::CorrespondingClass
+    );
+    for wire in ["correspondingClass", "allClasses", "both"] {
+        let project: Project = serde_json::from_value(serde_json::json!({
+            "id": "test", "name": "test", "recognitionSettings": {
+                "supportClassFilterMode": wire, "stopOnFiveStarCeDrop": true, "fiveStarCeDropTargetCount": 3,
+            }
+        })).unwrap();
+        let normalized = normalize_project(project);
+        let value = serde_json::to_value(&normalized).unwrap();
+        assert_eq!(value["recognitionSettings"]["supportClassFilterMode"], wire);
+        assert_eq!(value["recognitionSettings"]["fiveStarCeDropTargetCount"], 3);
+    }
+    assert!(serde_json::from_value::<ProjectRecognitionSettings>(
+        serde_json::json!({ "supportClassFilterMode": "unknown" })
+    )
+    .is_err());
 }

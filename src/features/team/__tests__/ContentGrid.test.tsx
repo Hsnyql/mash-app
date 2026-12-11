@@ -9,6 +9,16 @@ import { createInitialProjectSlots } from "../projectSlots";
 import type { Servant } from "../../../types/servant";
 import type { CraftEssence } from "../../../types/craftEssence";
 import type { GrandClassDefinition, Project } from "../../../types/project";
+import { useCraftEssencePickerData } from "../useCraftEssencePickerData";
+
+vi.mock("../useCraftEssencePickerData", () => ({
+  useCraftEssencePickerData: vi.fn((catalog: CraftEssence[], grandBondOnly: boolean, servantId: number | null) => ({
+    craftEssences: grandBondOnly ? servantId == null ? [] : catalog.slice(1, 2) : catalog,
+    recommendedIds: catalog.map((ce) => ce.id),
+    bonusDetails: {}, emptyReason: grandBondOnly && servantId == null ? "请先选择冠位从者" : null,
+    loading: false, error: null,
+  })),
+}));
 
 const GRAND_CLASS_DEFINITIONS: GrandClassDefinition[] = [
   { id: "saber", label: "剑阶冠位", servantClass: "Saber", roles: [], cardPriorityEnabled: true, autoOrderChangeRoles: [], validationMessage: "" },
@@ -16,8 +26,10 @@ const GRAND_CLASS_DEFINITIONS: GrandClassDefinition[] = [
   { id: "berserker", label: "狂阶冠位", servantClass: "Berserker", roles: [], cardPriorityEnabled: true, autoOrderChangeRoles: [], validationMessage: "" },
 ];
 
-function ContentGrid(props: ComponentProps<typeof ActualContentGrid>) {
-  return <ActualContentGrid {...props} grandClassDefinitions={GRAND_CLASS_DEFINITIONS} />;
+type GridProps = ComponentProps<typeof ActualContentGrid>;
+
+function ContentGrid(props: Omit<GridProps, "onUpdateOwnedGrandSlot"> & Partial<Pick<GridProps, "onUpdateOwnedGrandSlot">>) {
+  return <ActualContentGrid onUpdateOwnedGrandSlot={vi.fn()} {...props} grandClassDefinitions={GRAND_CLASS_DEFINITIONS} />;
 }
 
 function buildSlots(): SlotItem[] {
@@ -870,6 +882,7 @@ describe("ContentGrid", () => {
         onSlotsChange={vi.fn()}
         activeProject={{
           ...PROJECT,
+          supportServantId: ALTRIA_CASTER.id,
           supportGrandMode: true,
           supportGrandCraftEssenceIds: [1, null, 2],
         }}
@@ -882,7 +895,9 @@ describe("ContentGrid", () => {
     expect(screen.getByLabelText("冠位礼装 3：Black Grail")).toBeInTheDocument();
 
     await user.click(screen.getByLabelText("选择冠位礼装 2"));
+    expect(useCraftEssencePickerData).toHaveBeenCalledWith(CES, true, ALTRIA_CASTER.id);
     const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getAllByRole("option")).toHaveLength(1);
     await user.click(within(dialog).getByText("Black Grail"));
     expect(onUpdateActiveProject).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -896,6 +911,115 @@ describe("ContentGrid", () => {
         supportGrandCraftEssenceIds: [null, null, 2],
       })
     );
+  });
+
+  it("shows the owned Grand switch only on an occupied card and restores all three positions", async () => {
+    const user = userEvent.setup();
+    const onUpdateOwnedGrandSlot = vi.fn().mockResolvedValue(undefined);
+    const slots = buildSlots();
+    slots[0] = { ...slots[0], servant: MASH, craftEssence: CES[0] };
+    const grid = (enabled: boolean) => <ContentGrid
+      servants={SERVANTS} craftEssences={CES} slots={slots}
+      onSlotsChange={vi.fn()} onUpdateActiveProject={vi.fn()} onUpdateOwnedGrandSlot={onUpdateOwnedGrandSlot}
+      activeProject={{ ...PROJECT, slots: PROJECT.slots.map((slot, index) => index === 0 ? {
+        ...slot, servantId: MASH.id, ownedGrandMode: enabled,
+        ownedGrandBondCraftEssenceId: 2, ownedGrandCraftEssenceId: 1,
+      } : slot) }}
+    />;
+    const { container, rerender } = renderWithTheme(grid(false));
+    const cards = container.querySelectorAll<HTMLElement>(".slot-card");
+    const owned = within(cards[0]);
+    expect(within(cards[1]).queryByRole("button", { name: /冠位模式/ })).not.toBeInTheDocument();
+    await user.click(owned.getByRole("button", { name: "开启冠位模式" }));
+    expect(onUpdateOwnedGrandSlot).toHaveBeenLastCalledWith("p1", "slot-0", MASH.id, { type: "mode", enabled: true });
+    rerender(grid(true));
+    expect(owned.getByLabelText("普通礼装：Kaleidoscope")).toBeInTheDocument();
+    expect(owned.getByLabelText("羁绊礼装：Black Grail")).toBeInTheDocument();
+    expect(owned.getByLabelText("冠位礼装：Kaleidoscope")).toBeInTheDocument();
+    await user.click(owned.getByRole("button", { name: "关闭冠位模式" }));
+    expect(onUpdateOwnedGrandSlot).toHaveBeenLastCalledWith("p1", "slot-0", MASH.id, { type: "mode", enabled: false });
+    rerender(grid(false));
+    expect(owned.queryByLabelText("羁绊礼装：Black Grail")).not.toBeInTheDocument();
+    rerender(grid(true));
+    expect(owned.getByLabelText("羁绊礼装：Black Grail")).toBeInTheDocument();
+  });
+
+  it("selects and clears owned Grand CEs independently without support filters or alternatives", async () => {
+    const user = userEvent.setup();
+    const onUpdateOwnedGrandSlot = vi.fn().mockResolvedValue(undefined);
+    const onSlotsChange = vi.fn();
+    const slots = buildSlots();
+    slots[0] = { ...slots[0], servant: MASH, craftEssence: CES[0] };
+    const { container } = renderWithTheme(<ContentGrid
+      servants={SERVANTS} craftEssences={CES} slots={slots} onSlotsChange={onSlotsChange}
+      onUpdateActiveProject={vi.fn()} onUpdateOwnedGrandSlot={onUpdateOwnedGrandSlot}
+      activeProject={{ ...PROJECT, supportServantId: ALTRIA_CASTER.id, slots: PROJECT.slots.map((slot, index) =>
+        index === 0 ? { ...slot, servantId: MASH.id, ownedGrandMode: true, ownedGrandCraftEssenceId: 1 } : slot,
+      ) }}
+    />);
+    const owned = within(container.querySelector<HTMLElement>(".slot-card")!);
+    expect(owned.queryByRole("button", { name: /^新增/ })).not.toBeInTheDocument();
+    await user.click(owned.getByLabelText("选择羁绊礼装"));
+    let dialog = screen.getByRole("dialog", { name: "选择礼装" });
+    expect(useCraftEssencePickerData).toHaveBeenCalledWith(CES, true, MASH.id);
+    expect(within(dialog).queryByText("满破礼装")).not.toBeInTheDocument();
+    await user.click(within(dialog).getByText("Black Grail"));
+    expect(onUpdateOwnedGrandSlot).toHaveBeenLastCalledWith("p1", "slot-0", MASH.id, {
+      type: "bondCraftEssence", craftEssenceId: 2,
+    });
+
+    await user.click(owned.getByLabelText("冠位礼装：Kaleidoscope"));
+    dialog = screen.getByRole("dialog", { name: "选择礼装" });
+    await user.click(within(dialog).getByText("Black Grail"));
+    expect(onUpdateOwnedGrandSlot).toHaveBeenLastCalledWith("p1", "slot-0", MASH.id, {
+      type: "grandCraftEssence", craftEssenceId: 2,
+    });
+    await user.click(owned.getByRole("button", { name: "清除冠位礼装" }));
+    expect(onUpdateOwnedGrandSlot).toHaveBeenLastCalledWith("p1", "slot-0", MASH.id, {
+      type: "grandCraftEssence", craftEssenceId: null,
+    });
+
+    await user.click(owned.getByLabelText("普通礼装：Kaleidoscope"));
+    dialog = screen.getByRole("dialog", { name: "选择礼装" });
+    await user.click(within(dialog).getByText("Black Grail"));
+    expect(onSlotsChange.mock.lastCall?.[0][0]).toMatchObject({ craftEssence: CES[1], craftEssences: [CES[1]] });
+    expect(onUpdateOwnedGrandSlot).toHaveBeenCalledTimes(3);
+  });
+
+  it("can clear either owned Grand CE after switching to a catalog without it", async () => {
+    const user = userEvent.setup();
+    const onUpdateOwnedGrandSlot = vi.fn().mockResolvedValue(undefined);
+    const slots = buildSlots();
+    slots[0] = { ...slots[0], servant: ALTRIA_SABER };
+    const project = {
+      ...PROJECT,
+      slots: PROJECT.slots.map((slot, index) => index === 0 ? {
+        ...slot, servantId: ALTRIA_SABER.id, ownedGrandMode: true,
+        ownedGrandBondCraftEssenceId: 2, ownedGrandCraftEssenceId: 2223,
+      } : slot),
+    };
+    const regionalCatalog: CraftEssence[] = [
+      ...CES, { id: 2223, rarity: 5, category: "normal", name: "固有时制御" },
+    ];
+    const grid = (catalog: CraftEssence[]) => <ContentGrid
+      servants={[ALTRIA_SABER]} craftEssences={catalog} slots={slots}
+      onSlotsChange={vi.fn()} onUpdateActiveProject={vi.fn()}
+      onUpdateOwnedGrandSlot={onUpdateOwnedGrandSlot} activeProject={project}
+    />;
+    const { container, rerender } = renderWithTheme(grid(regionalCatalog));
+    const owned = within(container.querySelector<HTMLElement>(".slot-card")!);
+    expect(owned.getByRole("button", { name: "羁绊礼装：Black Grail" })).toBeVisible();
+    expect(owned.getByRole("button", { name: "冠位礼装：固有时制御" })).toBeVisible();
+
+    rerender(grid(CES.slice(0, 1)));
+    expect(owned.getByRole("button", { name: "羁绊礼装：未识别 #2" })).toBeVisible();
+    expect(owned.getByRole("button", { name: "冠位礼装：未识别 #2223" })).toBeVisible();
+    await user.click(owned.getByRole("button", { name: "清除冠位礼装" }));
+    await user.click(owned.getByRole("button", { name: "清除羁绊礼装" }));
+    expect(onUpdateOwnedGrandSlot.mock.calls).toEqual([
+      ["p1", "slot-0", ALTRIA_SABER.id, { type: "grandCraftEssence", craftEssenceId: null }],
+      ["p1", "slot-0", ALTRIA_SABER.id, { type: "bondCraftEssence", craftEssenceId: null }],
+    ]);
   });
 
   it("supports managed multi-select for grand CE slots 1 and 3 but keeps slot 2 single-select", async () => {
@@ -930,6 +1054,16 @@ describe("ContentGrid", () => {
 
     await user.click(screen.getByLabelText("冠位礼装 2：Black Grail"));
     expect(await screen.findByRole("dialog", { name: "选择礼装" })).toBeInTheDocument();
+  });
+
+  it("requires a pinned servant before offering a grand second-slot CE", async () => {
+    const user = userEvent.setup();
+    renderWithTheme(<ContentGrid servants={SERVANTS} craftEssences={CES} slots={buildSlots()}
+      onSlotsChange={vi.fn()} activeProject={{ ...PROJECT, supportGrandMode: true }}
+      onUpdateActiveProject={vi.fn()} />);
+    await user.click(screen.getByLabelText("选择冠位礼装 2"));
+    expect(screen.getByText("请先选择冠位从者")).toBeInTheDocument();
+    expect(screen.queryByRole("option")).not.toBeInTheDocument();
   });
 
   it("stacks grand support craft essences and falls back when card art fails", async () => {

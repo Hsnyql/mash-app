@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use tauri::Manager;
 
 mod display;
+pub(crate) use display::{DisplaySize, PixelSize};
 
 pub(crate) const BLUESTACKS_SERIAL: &str = "127.0.0.1:5555";
 
@@ -14,6 +15,7 @@ pub struct Adb {
     device: Option<String>,
     selected_serial: Option<String>,
     display_id: u32,
+    is_mumu: bool,
     mumu_lookup: std::sync::Arc<std::sync::Mutex<()>>,
     emulator_selection:
         std::sync::Arc<std::sync::Mutex<crate::commands::emulator::EmulatorSettings>>,
@@ -24,6 +26,7 @@ enum DisplayBinding {
     Ordinary,
     Preview,
     Automation,
+    AutomationPreview,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,7 +70,7 @@ pub(crate) fn resolve_adb_path(app: &tauri::AppHandle) -> PathBuf {
 impl Adb {
     /// Keep the enumerated transport even if it disconnects during preview.
     pub(crate) fn from_ready_serial(
-        app: &tauri::AppHandle,
+        app: &crate::ProfileApp,
         adb_path: PathBuf,
         serial: String,
     ) -> Self {
@@ -76,6 +79,7 @@ impl Adb {
             device: Some(serial),
             selected_serial: None,
             display_id: 0,
+            is_mumu: false,
             mumu_lookup: app.state::<crate::platform::MuMuLookupState>().0.clone(),
             emulator_selection: app
                 .state::<crate::commands::emulator::EmulatorSelectionState>()
@@ -84,12 +88,13 @@ impl Adb {
         }
     }
 
-    pub fn new(app: &tauri::AppHandle, selected_serial: Option<String>) -> Self {
+    pub fn new(app: &crate::ProfileApp, selected_serial: Option<String>) -> Self {
         Self {
             adb_path: resolve_adb_path(app),
             device: None,
             selected_serial,
             display_id: 0,
+            is_mumu: false,
             mumu_lookup: app.state::<crate::platform::MuMuLookupState>().0.clone(),
             emulator_selection: app
                 .state::<crate::commands::emulator::EmulatorSelectionState>()
@@ -112,6 +117,10 @@ impl Adb {
         self.display_id
     }
 
+    pub(crate) fn emulator_name(&self) -> Option<&'static str> {
+        self.is_mumu.then_some("MuMu")
+    }
+
     pub(crate) fn connect_for_game(&mut self) -> Result<(), String> {
         self.connect()?;
         self.bind_game_display()
@@ -120,6 +129,11 @@ impl Adb {
     pub(crate) fn connect_for_automation(&mut self) -> Result<(), String> {
         self.connect()?;
         self.bind_game_display_with_policy(DisplayBinding::Automation)
+    }
+
+    pub(crate) fn connect_for_automation_preview(&mut self) -> Result<(), String> {
+        self.connect()?;
+        self.bind_game_display_with_policy(DisplayBinding::AutomationPreview)
     }
 
     pub(crate) fn bind_game_display(&mut self) -> Result<(), String> {
@@ -134,6 +148,7 @@ impl Adb {
 
     fn bind_game_display_with_policy(&mut self, binding: DisplayBinding) -> Result<(), String> {
         self.display_id = 0;
+        self.is_mumu = false;
         let _lookup = self.mumu_lookup.lock().map_err(|_| "MuMu SDK 查询锁异常")?;
         let serial = self.serial().ok_or("ADB 尚未连接")?;
         let selection = self.emulator_selection.lock().unwrap().clone();
@@ -141,13 +156,18 @@ impl Adb {
             crate::commands::emulator::EmulatorMode::Other => {
                 if crate::platform::is_mumu_device(self.path(), serial)? {
                     let mut settings = self.emulator_selection.lock().unwrap();
-                    let allowed = binding == DisplayBinding::Automation
-                        && settings.skip_other_once_for.as_deref() == Some(serial);
+                    let allowed = matches!(
+                        binding,
+                        DisplayBinding::Automation | DisplayBinding::AutomationPreview
+                    ) && settings.skip_other_once_for.as_deref() == Some(serial);
                     if allowed {
-                        settings.skip_other_once_for = None;
+                        if binding == DisplayBinding::Automation {
+                            settings.skip_other_once_for = None;
+                        }
                     } else {
                         return Err("所选 ADB 设备具有 MuMu 显示屏。请在右下角“选择模拟器”中选择安装路径，或确认本次按其他模拟器使用".into());
                     }
+                    self.is_mumu = true;
                 }
             }
             mode => {
@@ -161,8 +181,13 @@ impl Adb {
                 } else {
                     None
                 };
-                self.display_id =
-                    crate::platform::resolve_mumu_display(self.path(), serial, root)?.unwrap_or(0);
+                if let Some(display_id) =
+                    crate::platform::resolve_mumu_display(self.path(), serial, root)?
+                {
+                    // The single-display shortcut returns display 0 for any device.
+                    self.is_mumu = display_id != 0;
+                    self.display_id = display_id;
+                }
             }
         }
         Ok(())
@@ -260,6 +285,7 @@ impl Adb {
             if devices.iter().any(|device| device.serial == serial) {
                 return Ok(Some(serial.to_string()));
             }
+            return Err(format!("所选 ADB 设备不在线：{serial}"));
         }
         if devices
             .iter()
@@ -274,17 +300,6 @@ impl Adb {
             Ok(None)
         } else {
             Err("检测到多个 ADB 设备，请先选择要使用的设备".into())
-        }
-    }
-
-    pub(crate) fn refresh_connection(adb_path: &std::path::Path) {
-        for args in [
-            ["disconnect", BLUESTACKS_SERIAL].as_slice(),
-            ["kill-server"].as_slice(),
-            ["start-server"].as_slice(),
-            ["connect", BLUESTACKS_SERIAL].as_slice(),
-        ] {
-            adb_command(adb_path).args(args).output().ok();
         }
     }
 
@@ -338,17 +353,34 @@ impl Adb {
         }
     }
 
-    #[allow(dead_code)]
     fn parse_size_token(text: &str) -> Option<(u32, u32)> {
         let token = text.split_whitespace().find(|part| part.contains('x'))?;
         let (w, h) = token.split_once('x')?;
         let width = w.parse::<u32>().ok()?;
         let height = h.parse::<u32>().ok()?;
-        Some((width, height))
+        (width > 0 && height > 0).then_some((width, height))
+    }
+
+    fn parse_screen_size(output: &str) -> Option<(u32, u32)> {
+        // Android input uses the logical override, not the physical panel size.
+        output
+            .lines()
+            .find_map(|line| {
+                line.trim()
+                    .strip_prefix("Override size:")
+                    .and_then(Self::parse_size_token)
+            })
+            .or_else(|| {
+                output.lines().find_map(|line| {
+                    let size = line.split_once(':').map_or(line, |(_, size)| size);
+                    Self::parse_size_token(size)
+                })
+            })
     }
 
     /// Detect and connect to a device. Must be called before other operations.
     pub fn connect(&mut self) -> Result<(), String> {
+        self.is_mumu = false;
         Self::connect_preferred_serial(&self.adb_path, self.selected_serial.as_deref());
 
         let output = adb_command(&self.adb_path)
@@ -383,14 +415,7 @@ impl Adb {
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
-        stdout.lines().find_map(|line| {
-            let trimmed = line.trim();
-            if let Some((_, rhs)) = trimmed.split_once(':') {
-                Self::parse_size_token(rhs.trim())
-            } else {
-                Self::parse_size_token(trimmed)
-            }
-        })
+        Self::parse_screen_size(&stdout)
     }
 
     /// Capture a screenshot and write the PNG to a temp file.
@@ -601,6 +626,51 @@ fn build_settle_swipe_script_for_display(
 mod tests {
     use super::*;
 
+    #[test]
+    fn screen_size_prefers_valid_override_regardless_of_output_order() {
+        for output in [
+            "Physical size: 1080x2400\nOverride size: 1080x1920\n",
+            "Override size: 1080x1920\nPhysical size: 1080x2400\n",
+            " Physical size: 1080x2400\r\n Override size: 1080x1920\r\n",
+        ] {
+            assert_eq!(Adb::parse_screen_size(output), Some((1080, 1920)));
+        }
+    }
+
+    #[test]
+    fn screen_size_falls_back_when_override_is_missing_or_invalid() {
+        for output in [
+            "Physical size: 1080x2400\n",
+            "Physical size: 1080x2400\nOverride size: invalid\n",
+            "Physical size: 1080x2400\nOverride size: 0x1920\n",
+            "Physical size: 1080x2400\nOverride size: 1080x0\n",
+            "1080x2400\n",
+        ] {
+            assert_eq!(Adb::parse_screen_size(output), Some((1080, 2400)));
+        }
+        for output in ["", "error: device offline", "Physical size: invalid", "0x0"] {
+            assert_eq!(Adb::parse_screen_size(output), None);
+        }
+    }
+
+    #[test]
+    fn screen_size_preserves_native_16_9_and_honors_its_override() {
+        for (output, expected) in [
+            ("Physical size: 1080x1920\n", (1080, 1920)),
+            ("Physical size: 1920x1080\n", (1920, 1080)),
+            (
+                "Physical size: 1080x1920\nOverride size: 1080x1920\n",
+                (1080, 1920),
+            ),
+            (
+                "Physical size: 1080x1920\nOverride size: 720x1280\n",
+                (720, 1280),
+            ),
+        ] {
+            assert_eq!(Adb::parse_screen_size(output), Some(expected));
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn display_diagnostics_preserve_physical_and_override_values_for_selected_display() {
@@ -622,6 +692,7 @@ mod tests {
                 device: Some("emulator-5554".into()),
                 selected_serial: None,
                 display_id,
+                is_mumu: false,
                 mumu_lookup: Default::default(),
                 emulator_selection: Default::default(),
             };
@@ -634,6 +705,11 @@ mod tests {
             assert_eq!(
                 info["wmDensity"]["output"],
                 "Physical density: 320\nOverride density: 240"
+            );
+            assert_eq!(
+                adb.screen_size(),
+                Some((720, 1280)),
+                "input coordinates must use the selected display's override size"
             );
             std::fs::remove_file(&adb_path).unwrap();
             let unavailable = adb.diagnostic_display_info();
@@ -712,10 +788,7 @@ mod tests {
              emulator-5554\tdevice\n\
              127.0.0.1:5555\tdevice\n",
         );
-        assert_eq!(
-            Adb::select_ready_serial(&devices, Some("missing")).unwrap(),
-            Some("127.0.0.1:5555".into())
-        );
+        assert!(Adb::select_ready_serial(&devices, Some("missing")).is_err());
         assert_eq!(
             Adb::select_ready_serial(&devices, None).unwrap(),
             Some("127.0.0.1:5555".into())

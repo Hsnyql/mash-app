@@ -1,20 +1,28 @@
 mod adb;
-mod automation_coordinator;
 mod automation_error;
 mod battle_statistics;
+mod bond_team_autofill;
 mod commands;
 mod craft_essence_enhancement_runner;
+mod device_operation;
 mod enhancement_runner;
+mod formation_share;
+mod mcp;
 mod friend_point_summon_runner;
 mod models;
 mod operation_log;
+mod packet_capture;
 mod paths;
 mod platform;
+mod profiles;
 mod recognition_diagnostics;
 mod runner;
 mod screen;
 mod server;
 mod storage;
+mod storage_management;
+#[cfg(any(dev, test))]
+mod telemetry;
 mod touch;
 
 #[cfg(test)]
@@ -25,14 +33,8 @@ use std::fs;
 use std::io::Write;
 #[cfg(test)]
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 use tauri::Manager;
-
-use automation_coordinator::AutomationCoordinator;
-use craft_essence_enhancement_runner::CraftEssenceEnhancementRunnerHandle;
-use enhancement_runner::EnhancementRunnerHandle;
-use friend_point_summon_runner::FriendPointSummonRunnerHandle;
-use runner::RunnerHandle;
+pub(crate) use profiles::runtime::{ProfileApp, ProfileState};
 
 pub use models::*;
 pub use server::{
@@ -53,54 +55,117 @@ pub(crate) use paths::*;
 // ---------------------------------------------------------------------------
 
 pub fn run() {
+    let requested_profile = match profiles::windows::startup_profile_arg(std::env::args_os().skip(1)) {
+        Ok(profile) => profile,
+        Err(error) => {
+            eprintln!("[profile] {error}");
+            return;
+        }
+    };
+    #[cfg(dev)]
+    let mut telemetry = telemetry::init();
+
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_shell::init())
-        .setup(|app| {
-            let adb_device_settings =
-                load_adb_device_settings(app.handle()).map_err(std::io::Error::other)?;
-            let emulator_settings = commands::emulator::load_emulator_settings(app.handle())
-                .map_err(std::io::Error::other)?;
-            let server = load_server_setting(app.handle()).map_err(std::io::Error::other)?;
-            let recognition_settings =
-                load_recognition_settings(app.handle()).map_err(std::io::Error::other)?;
-            let debug_settings = commands::settings::load_debug_settings(app.handle())
-                .map_err(std::io::Error::other)?;
-            let app_ui_settings = commands::projects::read_app_ui_settings_from_path(
-                &app_ui_settings_path(app.handle()),
-            )
-            .map_err(std::io::Error::other)?;
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .setup(move |app| {
+            let data_root = paths::app_data_dir(app.handle());
+            let report_open_error = |error| {
+                let handle = app.handle().clone();
+                profiles::windows::report_open_error(app.handle(), error, move |_| handle.exit(1));
+            };
+            let instance = match profiles::instance::claim_application(&data_root, requested_profile)
+            {
+                Ok(Some(instance)) => instance,
+                Ok(None) => {
+                    app.handle().exit(0);
+                    return Ok(());
+                }
+                Err(error) => {
+                    report_open_error(error);
+                    return Ok(());
+                }
+            };
+            let (profiles, migration) = match profiles::prepare_startup(&data_root) {
+                Ok(startup) => startup,
+                Err(error) => {
+                    report_open_error(error);
+                    return Ok(());
+                }
+            };
+            app.manage(profiles);
+            app.manage(migration);
+            app.manage(profiles::windows::ProfileWindows::default());
+            commands::catalog::initialize_catalogs(data_root.clone());
             platform::configure_app_menu(app)?;
             refresh_asset_protocol_scope(app.handle())?;
-            app.manage(Mutex::new(adb_device_settings));
-            app.manage(commands::emulator::EmulatorSelectionState::new(
-                emulator_settings,
-            ));
-            app.manage(Mutex::new(server));
-            app.manage(platform::MuMuLookupState::default());
-            app.manage(Mutex::new(recognition_settings));
-            app.manage(Mutex::new(debug_settings));
-            app.manage(Mutex::new(app_ui_settings));
-            app.manage(Mutex::new(RunnerHandle::new_idle()));
-            app.manage(Mutex::new(EnhancementRunnerHandle::new_idle()));
-            app.manage(Mutex::new(CraftEssenceEnhancementRunnerHandle::new_idle()));
-            app.manage(Mutex::new(FriendPointSummonRunnerHandle::new_idle()));
-            app.manage(AutomationCoordinator::default());
-            app.manage(recognition_diagnostics::DiagnosticLogs::default());
-            app.manage(recognition_diagnostics::DiagnosticStore::default());
-            app.manage(commands::projects::CommandEditorLock::default());
-            app.manage(Arc::new(ResourceDownloadCancelState::default()));
-            app.manage(commands::debug::DebugSidecar::new());
-            app.manage(commands::rank_up_quest::RankUpQuestCaptureState::default());
+            if let Err(error) = profiles::windows::open_requested(app.handle(), requested_profile) {
+                if requested_profile.is_some() {
+                    report_open_error(error);
+                    return Ok(());
+                }
+                if let Err(error) = profiles::recovery::show(app.handle(), error) {
+                    report_open_error(error);
+                    return Ok(());
+                }
+            }
+            profiles::instance::watch_application(app.handle(), instance, data_root);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            storage_management::get_storage_directories,
+            storage_management::move_storage_directory,
+            storage_management::cleanup::list_storage_cleanup,
+            storage_management::cleanup::preview_storage_cleanup,
+            storage_management::cleanup::clean_storage,
+            storage_management::cleanup::clean_legacy_storage,
+            profiles::list_profiles,
+            profiles::create_profile,
+            profiles::rename_profile,
+            profiles::windows::delete_profile,
+            profiles::windows::current_profile,
+            profiles::windows::open_profile,
+            profiles::recovery::get_startup_profile_recovery,
+            profiles::windows::open_debug_canvas,
+            profiles::shared_resources::begin_application_update,
+            profiles::shared_resources::finish_application_update,
+            profiles::debug_preferences::load_debug_page_preferences,
+            profiles::debug_preferences::save_debug_page_preferences,
+            commands::settings::check_application_update,
+            mcp::get_mcp_server_status,
+            mcp::start_mcp_server,
+            mcp::set_mcp_battle_permission,
+            mcp::stop_mcp_server,
+            mcp::copy_mcp_client_config,
+            commands::packet_capture::install_capture_certificate,
+            commands::packet_capture::configure_packet_capture,
+            commands::packet_capture::start_packet_capture,
+            commands::packet_capture::get_packet_capture_authorization,
+            commands::packet_capture::submit_packet_capture_api_key,
+            commands::packet_capture::setup_packet_capture,
+            commands::packet_capture::get_packet_capture_apps,
+            commands::packet_capture::select_packet_capture_app,
+            commands::packet_capture::get_packet_capture_workspace,
+            commands::packet_capture::list_team_autofill_sources,
+            commands::projects::autofill::preview_team_autofill,
+            commands::projects::autofill::apply_team_autofill,
+            commands::packet_capture::select_packet_capture_record,
+            commands::packet_capture::delete_packet_capture_record,
+            commands::packet_capture::copy_packet_capture_response,
+            commands::packet_capture::export_packet_capture_response,
+            commands::packet_capture::import::begin_packet_capture_import,
+            commands::packet_capture::import::preview_packet_capture_import,
+            commands::packet_capture::import::cancel_packet_capture_import,
+            commands::packet_capture::import::confirm_packet_capture_import,
+            commands::packet_capture::stop_packet_capture,
             commands::window_chrome::get_window_chrome,
             commands::window_chrome::window_chrome_action,
             commands::catalog::get_servants,
             commands::catalog::get_craft_essences,
+            commands::catalog::get_craft_essence_picker_data,
             commands::catalog::get_mystic_codes,
             commands::catalog::get_servant_skill_selection,
             commands::catalog::get_servant_skill_targeting,
@@ -122,6 +187,7 @@ pub fn run() {
             commands::catalog::get_append_skill_icon_paths,
             commands::catalog::get_command_spell_icon_paths,
             commands::catalog::get_attack_card_icon_paths,
+            commands::catalog::get_command_codes,
             commands::catalog::get_template_asset_path,
             commands::catalog::list_servant_portraits,
             commands::catalog::save_servant_portrait_selection,
@@ -136,7 +202,12 @@ pub fn run() {
             commands::projects::pick_config_import_file,
             commands::projects::preview_config_import,
             commands::projects::import_configurations,
+            commands::projects::create_formation_share,
+            commands::projects::preview_formation_share,
+            commands::projects::import_formation_share,
+            commands::projects::discard_formation_share_preview,
             commands::projects::list_projects,
+            commands::projects::ensure_default_project,
             commands::projects::get_project_catalog,
             commands::projects::create_project_group,
             commands::projects::rename_project_group,
@@ -155,19 +226,28 @@ pub fn run() {
             commands::projects::set_app_color_theme,
             commands::projects::get_battle_start_panel,
             commands::projects::set_battle_start_panel,
+            commands::projects::get_skill_editor_layout,
+            commands::projects::set_skill_editor_layout,
+            commands::projects::get_servant_picker_settings,
+            commands::projects::update_servant_picker_settings,
             commands::projects::get_mystic_code_gender,
             commands::projects::set_mystic_code_gender,
             commands::projects::create_project,
             commands::projects::duplicate_project,
             commands::projects::update_project,
+            commands::projects::update_owned_grand_slot,
+            commands::projects::get_project_recognition_settings,
+            commands::projects::set_project_recognition_threshold,
             commands::projects::delete_project,
             commands::projects::delete_slot_servant,
             commands::adb::check_adb,
-            commands::adb::connect_adb_port,
+            commands::adb::connect_adb_device,
             commands::adb::get_selected_adb_device,
             commands::adb::refresh_adb_devices_with_previews,
-            commands::adb::reset_bluestacks_adb_connection,
+            commands::adb::reset_adb_connection,
             commands::adb::save_adb_screenshot,
+            commands::adb::resolution::get_device_resolution,
+            commands::adb::resolution::reset_device_resolution,
             commands::adb::select_adb_device,
             commands::emulator::get_emulator_options,
             commands::emulator::supports_emulator_selection,
@@ -180,6 +260,8 @@ pub fn run() {
             commands::settings::get_server,
             commands::settings::set_server,
             commands::settings::get_recognition_settings,
+            commands::settings::get_touch_control_mode,
+            commands::settings::set_touch_control_mode,
             commands::settings::get_debug_settings,
             commands::settings::set_image_recognition_debug_mode,
             commands::settings::set_sequence_recognition_debug_mode,
@@ -197,6 +279,7 @@ pub fn run() {
             commands::settings::set_support_full_list_ocr_fallback,
             commands::settings::set_auto_friend_request,
             commands::settings::set_unknown_screen_timeout_count,
+            commands::settings::set_ap_recovery_confirm_wait_ms,
             commands::settings::set_auto_capture_battle_before_attack,
             commands::settings::set_auto_capture_battle_result_loot,
             commands::settings::set_auto_capture_skill_use_probe,
@@ -207,9 +290,13 @@ pub fn run() {
             commands::automation::start_automation,
             commands::rank_up_quest::capture_rank_up_quest_page,
             commands::automation::start_rank_up_quest_automation,
+            commands::interlude::capture_interlude_page,
+            commands::automation::start_interlude_automation,
             commands::automation::stop_automation,
             commands::automation::stop_automation_after_current,
             commands::automation::get_automation_status,
+            commands::automation::get_team_verification,
+            commands::automation::resolve_team_verification,
             battle_statistics::get_battle_daily_statistics,
             commands::automation::start_enhancement_automation,
             commands::automation::stop_enhancement_automation,
@@ -220,6 +307,12 @@ pub fn run() {
             commands::automation::start_friend_point_summon_automation,
             commands::automation::stop_friend_point_summon_automation,
             commands::automation::get_friend_point_summon_automation_status,
+            commands::automation::start_lottery_draw,
+            commands::automation::stop_lottery_draw,
+            commands::automation::get_lottery_draw_status,
+            commands::automation::capture_lottery_draw_screen,
+            commands::automation::get_lottery_draw_position,
+            commands::automation::save_lottery_draw_position,
             recognition_diagnostics::list_recognition_diagnostics,
             recognition_diagnostics::export_recognition_diagnostic,
             recognition_diagnostics::delete_recognition_diagnostic,
@@ -247,8 +340,15 @@ pub fn run() {
             commands::debug::warm_sidecar,
             commands::catalog::get_servant_metadata,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(move |app, event| {
+            profiles::shutdown::handle_event(app, &event);
+            #[cfg(dev)]
+            if matches!(event, tauri::RunEvent::Exit) {
+                drop(telemetry.take());
+            }
+        });
 }
 
 #[cfg(test)]

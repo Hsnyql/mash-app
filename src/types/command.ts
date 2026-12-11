@@ -1,4 +1,4 @@
-import type { GrandCardRuleConfig } from "./project";
+import type { GrandCardRuleConfig, GrandCardStrategy } from "./project";
 
 export type SkillSelectionType =
   | "SelectAddInfo"
@@ -20,6 +20,7 @@ export interface ServantAction {
   servantId?: number | null;
   servantIsSupport?: boolean;
   skill: string | null;
+  skillFormId?: number | null;
   skillSelection?: SkillSelection | null;
   target: string | null;
   targetMemberId?: string | null;
@@ -184,6 +185,7 @@ export interface AdvancedMainOutput {
 export interface AdvancedBattleTurn {
   id: string;
   actions: PreparationAction[];
+  grandCardStrategy?: GrandCardStrategy;
 }
 
 export interface AdvancedBattleScene {

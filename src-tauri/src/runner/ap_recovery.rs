@@ -4,9 +4,14 @@ use super::*;
 
 const AP_RECOVERY_CLOSE_POLL: Duration = Duration::from_millis(300);
 const AP_RECOVERY_CLOSE_TIMEOUT: Duration = Duration::from_secs(6);
-const AP_RECOVERY_CONFIRM_APPEAR_POLL: Duration = Duration::from_millis(200);
-const AP_RECOVERY_CONFIRM_APPEAR_TIMEOUT: Duration = Duration::from_secs(3);
+const AP_RECOVERY_SCROLL_SETTLE: Duration = Duration::from_millis(500);
 pub(crate) const AP_RECOVERY_TAP_SETTLE: Duration = Duration::from_millis(500);
+
+pub(crate) fn ap_recovery_confirm_wait_duration(wait_ms: u32) -> Duration {
+    Duration::from_millis(u64::from(
+        wait_ms.max(crate::commands::settings::AP_RECOVERY_CONFIRM_WAIT_MS_MIN),
+    ))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ApRecoveryPage {
@@ -37,6 +42,7 @@ pub(crate) fn ap_recovery_list_label_probes(
     match server {
         Server::Jp => JP_PROBES,
         Server::Cn => CN_PROBES,
+        Server::Tw => &[(AP_RECOVERY_LIST_LABEL_TEMPLATE, Some(1920.0))],
     }
 }
 
@@ -76,11 +82,11 @@ pub(crate) fn classify_ap_recovery_close_observation(screen: Screen) -> ApRecove
     }
 }
 
-pub(crate) fn ap_recovery_confirm_region(item: ApRecoveryItem) -> NormRect {
+pub(crate) fn ap_recovery_confirm_point(item: ApRecoveryItem) -> Point {
     match item {
-        ApRecoveryItem::Rainbow | ApRecoveryItem::Gold => AP_RECOVERY_CONFIRM_UPPER_REGION,
+        ApRecoveryItem::Rainbow | ApRecoveryItem::Gold => AP_RECOVERY_CONFIRM_UPPER,
         ApRecoveryItem::Silver | ApRecoveryItem::Bronze | ApRecoveryItem::Copper => {
-            AP_RECOVERY_CONFIRM_LOWER_REGION
+            AP_RECOVERY_CONFIRM_LOWER
         }
     }
 }
@@ -155,6 +161,36 @@ pub(crate) fn available_ap_recovery_items(
         .collect()
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ApRecoverySearchOutcome {
+    Handled,
+    NoBottomCandidates,
+    NotFound,
+}
+
+pub(super) fn search_ap_recovery_pages<T>(
+    context: &mut T,
+    available: &[ApRecoveryItem],
+    mut try_items: impl FnMut(&mut T, Vec<ApRecoveryTemplate>) -> AutomationResult<bool>,
+    tap_scrollbar: impl FnOnce(&mut T, Point) -> bool,
+) -> AutomationResult<ApRecoverySearchOutcome> {
+    let top_items = ap_recovery_candidates_for_page(available, ApRecoveryPage::Top);
+    if try_items(context, top_items)? {
+        return Ok(ApRecoverySearchOutcome::Handled);
+    }
+
+    let bottom_items = ap_recovery_candidates_for_page(available, ApRecoveryPage::Bottom);
+    if bottom_items.is_empty() {
+        return Ok(ApRecoverySearchOutcome::NoBottomCandidates);
+    }
+
+    if !tap_scrollbar(context, AP_RECOVERY_SCROLLBAR_BOTTOM) || try_items(context, bottom_items)? {
+        return Ok(ApRecoverySearchOutcome::Handled);
+    }
+
+    Ok(ApRecoverySearchOutcome::NotFound)
+}
+
 impl Runner {
     pub(crate) fn available_ap_recovery_items(&self) -> Vec<ApRecoveryItem> {
         available_ap_recovery_items(
@@ -162,10 +198,6 @@ impl Runner {
             self.config.ap_recovery_limits,
             &self.ap_recovery_usage,
         )
-    }
-
-    pub(crate) fn ap_recovery_candidates(&self, page: ApRecoveryPage) -> Vec<ApRecoveryTemplate> {
-        ap_recovery_candidates_for_page(&self.available_ap_recovery_items(), page)
     }
 
     pub(crate) fn find_ap_recovery_item(
@@ -213,50 +245,28 @@ impl Runner {
         if !self.tap_at("APRecovery", point) {
             return Ok(ApRecoveryUseOutcome::Failed);
         }
-        thread::sleep(AP_RECOVERY_TAP_SETTLE);
-
-        let Some(confirm_point) = self.wait_for_ap_recovery_confirm(item.item)? else {
+        // The quantity dialog is not a separately recognized base screen.
+        // Wait for its animation and tap directly without running CV in between.
+        let deadline = Instant::now()
+            + ap_recovery_confirm_wait_duration(self.config.ap_recovery_confirm_wait_ms);
+        while Instant::now() < deadline {
+            if self.is_cancelled() {
+                return Ok(ApRecoveryUseOutcome::Failed);
+            }
+            thread::sleep(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(50)),
+            );
+        }
+        if self.is_cancelled() {
             return Ok(ApRecoveryUseOutcome::Failed);
-        };
-        if !self.tap_at("APRecovery", confirm_point) {
+        }
+        if !self.tap_at("APRecovery", ap_recovery_confirm_point(item.item)) {
             return Ok(ApRecoveryUseOutcome::Failed);
         }
         thread::sleep(AP_RECOVERY_TAP_SETTLE);
         Ok(self.wait_for_ap_recovery_to_close()?)
-    }
-
-    fn wait_for_ap_recovery_confirm(
-        &mut self,
-        item: ApRecoveryItem,
-    ) -> AutomationResult<Option<Point>> {
-        let start = Instant::now();
-        loop {
-            if self.is_cancelled() {
-                return Ok(None);
-            }
-            match self
-                .sidecar()
-                .find_element(
-                    None,
-                    AP_RECOVERY_CONFIRM_TEMPLATE,
-                    ap_recovery_confirm_region(item),
-                    0.8,
-                )
-                .recoverable()?
-            {
-                Ok(Some(point)) => return Ok(Some(point)),
-                Ok(None) => {}
-                Err(err) => {
-                    self.fail_action("APRecovery", "识别苹果使用确认弹窗", err.to_string());
-                    return Ok(None);
-                }
-            }
-            if start.elapsed() >= AP_RECOVERY_CONFIRM_APPEAR_TIMEOUT {
-                self.emit_warn("APRecovery", "未检测到苹果使用确认弹窗，返回主循环重试");
-                return Ok(None);
-            }
-            thread::sleep(AP_RECOVERY_CONFIRM_APPEAR_POLL);
-        }
     }
 
     fn wait_for_ap_recovery_to_close(&mut self) -> AutomationResult<ApRecoveryUseOutcome> {
@@ -305,6 +315,28 @@ impl Runner {
         }
     }
 
+    fn try_ap_recovery_items(&mut self, items: Vec<ApRecoveryTemplate>) -> AutomationResult<bool> {
+        for item in items {
+            match self.find_ap_recovery_item(item).recoverable()? {
+                Ok(Some(point)) => {
+                    let outcome = self.tap_ap_recovery_item(item, point)?;
+                    self.finish_ap_recovery_attempt(item.item, outcome);
+                    return Ok(true);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    self.fail_action(
+                        "APRecovery",
+                        &format!("识别{}", item.label),
+                        err.to_string(),
+                    );
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) fn handle_ap_recovery(&mut self) -> AutomationResult<()> {
         if self.config.ap_recovery_items.is_empty() {
             self.emit("APRecovery", "行动力不足且未配置自动吃苹果，停止");
@@ -312,7 +344,8 @@ impl Runner {
             return Ok(());
         }
 
-        if self.available_ap_recovery_items().is_empty() {
+        let available = self.available_ap_recovery_items();
+        if available.is_empty() {
             self.emit("APRecovery", "所有已配置苹果均已达到使用上限，停止");
             self.transition_lifecycle(RunnerLifecycleEvent::Finished);
             return Ok(());
@@ -331,63 +364,26 @@ impl Runner {
             }
         }
 
-        for item in self.ap_recovery_candidates(ApRecoveryPage::Top) {
-            match self.find_ap_recovery_item(item).recoverable()? {
-                Ok(Some(point)) => {
-                    let outcome = self.tap_ap_recovery_item(item, point)?;
-                    self.finish_ap_recovery_attempt(item.item, outcome);
-                    return Ok(());
+        let outcome = search_ap_recovery_pages(
+            self,
+            &available,
+            Self::try_ap_recovery_items,
+            |runner, point| {
+                runner.emit("APRecovery", "上半页未找到可用道具，点击滚动条底部继续查找");
+                if !runner.tap_at("APRecovery", point) {
+                    return false;
                 }
-                Ok(None) => {}
-                Err(err) => {
-                    self.fail_action(
-                        "APRecovery",
-                        &format!("识别{}", item.label),
-                        err.to_string(),
-                    );
-                    return Ok(());
-                }
-            }
-        }
+                thread::sleep(AP_RECOVERY_SCROLL_SETTLE);
+                true
+            },
+        )?;
 
-        let bottom_items = self.ap_recovery_candidates(ApRecoveryPage::Bottom);
-        if bottom_items.is_empty() {
-            self.emit("APRecovery", "已配置苹果数量不足，停止");
-            self.transition_lifecycle(RunnerLifecycleEvent::Finished);
-            return Ok(());
-        }
-
-        self.emit("APRecovery", "上半页未找到可用道具，滚动到底部继续查找");
-        if !self.swipe_at(
-            "APRecovery",
-            AP_RECOVERY_SCROLL_FROM,
-            AP_RECOVERY_SCROLL_TO,
-            350,
-        ) {
-            return Ok(());
-        }
-        thread::sleep(ACTION_DELAY);
-
-        for item in bottom_items {
-            match self.find_ap_recovery_item(item).recoverable()? {
-                Ok(Some(point)) => {
-                    let outcome = self.tap_ap_recovery_item(item, point)?;
-                    self.finish_ap_recovery_attempt(item.item, outcome);
-                    return Ok(());
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    self.fail_action(
-                        "APRecovery",
-                        &format!("识别{}", item.label),
-                        err.to_string(),
-                    );
-                    return Ok(());
-                }
-            }
-        }
-
-        self.emit("APRecovery", "所有已配置苹果数量不足，停止");
+        let message = match outcome {
+            ApRecoverySearchOutcome::Handled => return Ok(()),
+            ApRecoverySearchOutcome::NoBottomCandidates => "已配置苹果数量不足，停止",
+            ApRecoverySearchOutcome::NotFound => "所有已配置苹果数量不足，停止",
+        };
+        self.emit("APRecovery", message);
         self.transition_lifecycle(RunnerLifecycleEvent::Finished);
         Ok(())
     }
