@@ -3,6 +3,7 @@ import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { invoke } from "@tauri-apps/api/core";
 import { emit as emitMenu, listen } from "@tauri-apps/api/event";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { WindowTitlebar } from "../features/window/WindowTitlebar";
 import type { DownloadEvent, Update } from "@tauri-apps/plugin-updater";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -14,6 +15,8 @@ import type { SelfCheckStatus } from "../types/selfCheck";
 import type { PacketCaptureWorkspace } from "../types/packetCapture";
 import type { LotteryDrawStatus } from "../types/lotteryDraw";
 import { checkApplicationUpdate } from "../features/settings/applicationUpdate";
+
+vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn(async () => {}) }));
 
 vi.mock("../features/settings/applicationUpdate", () => ({
   checkApplicationUpdate: vi.fn(async () => null),
@@ -38,7 +41,7 @@ function mockResourceEvents() {
     handlers.set(event, listeners);
     return () => { listeners.delete(handler); };
   });
-  return (event: "resource-manager-requested" | "catalogs-updated", id: number) => {
+  return (event: "resource-manager-requested" | "catalogs-updated" | "community-releases-requested", id: number) => {
     handlers.get(event)?.forEach((handler) => handler({ event, id, payload: null }));
   };
 }
@@ -1877,6 +1880,17 @@ describe("App active project restore", () => {
 
     expect(invoke).toHaveBeenCalledWith("cancel_resource_downloads");
     expect(await screen.findByText("第一套")).toBeInTheDocument();
+  });
+
+  it("opens the fork's releases without running the upstream updater", async () => {
+    const send = mockResourceEvents();
+    installAppMock(null);
+    vi.mocked(checkApplicationUpdate).mockClear();
+    renderWithTheme(<App theme="light" themePreference="light" onThemeChange={vi.fn()} />);
+    await waitFor(() => expect(listen).toHaveBeenCalledWith("community-releases-requested", expect.any(Function)));
+    act(() => send("community-releases-requested", 1));
+    expect(openUrl).toHaveBeenCalledWith("https://github.com/Hsnyql/mash-app/releases");
+    expect(checkApplicationUpdate).not.toHaveBeenCalled();
   });
 
   it.each(["daily", "manual"] as const)("opens release notes only for an available update after a %s check", async (source) => {

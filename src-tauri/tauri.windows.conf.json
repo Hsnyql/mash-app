@@ -4,7 +4,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Mash",
+        "title": "Mash Community",
         "create": false,
         "visible": false,
         "width": 1100,
@@ -36,16 +36,10 @@
           "SimpChinese",
           "English"
         ],
-        "displayLanguageSelector": true
+        "displayLanguageSelector": true,
+        "installerIcon": "icons/community/icon.ico",
+        "uninstallerIcon": "icons/community/icon.ico"
       }
-    }
-  },
-  "plugins": {
-    "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDg4MzRBQjM3NjcxNEQwNzYKUldSMjBCUm5ONnMwaUNqeHU1cExrZkdqUEwxZUJJREhia0t6YXRzS1IyQlhYZGQ1UzdleVdwdk0K",
-      "endpoints": [
-        "https://mash.xiaotongx.com/mash/releases/windows-stable/latest.json"
-      ]
     }
   }
 }

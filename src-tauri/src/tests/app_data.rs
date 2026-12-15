@@ -1,5 +1,23 @@
 use super::*;
 
+#[test]
+fn community_neither_imports_nor_offers_to_clean_other_mash_profiles() {
+    let config: serde_json::Value = serde_json::from_str(include_str!("../../tauri.conf.json")).unwrap();
+    assert_eq!(config["identifier"], crate::paths::COMMUNITY_ID);
+    assert_eq!(config["bundle"]["createUpdaterArtifacts"], false);
+    assert_eq!(config["plugins"]["updater"]["endpoints"], serde_json::json!([]));
+    let tmp = tempfile::tempdir().unwrap();
+    let current = tmp.path().join(crate::paths::COMMUNITY_ID);
+    for dir in ["com.mash.app", "mash", "com.xiaotongx.mash"] {
+        let legacy = tmp.path().join(dir);
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("projects.json"), b"[]").unwrap();
+    }
+    assert!(crate::paths::legacy_app_data_candidates(&current).is_empty());
+    assert!(!crate::paths::migrate_legacy_app_data(&current).unwrap().migrated);
+    assert!(!current.join("projects.json").exists());
+}
+
 // --- app data identifier migration --------------------------------
 
 #[test]

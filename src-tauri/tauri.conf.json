@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Mash",
-  "version": "0.38.0",
-  "identifier": "com.xiaotongx.mash",
+  "productName": "Mash Community",
+  "version": "0.38.0-community.1",
+  "identifier": "com.hsnyql.mash.community",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "Mash",
+        "title": "Mash Community",
         "create": false,
         "visible": false,
         "width": 1100,
@@ -43,11 +43,11 @@
     "active": true,
     "targets": "all",
     "icon": [
-      "icons/32x32.png",
-      "icons/128x128.png",
-      "icons/128x128@2x.png",
-      "icons/icon.icns",
-      "icons/icon.ico"
+      "icons/community/32x32.png",
+      "icons/community/128x128.png",
+      "icons/community/128x128@2x.png",
+      "icons/community/icon.icns",
+      "icons/community/icon.ico"
     ],
     "externalBin": [],
     "macOS": {
@@ -103,16 +103,18 @@
       "resources/scrcpy/scrcpy-server.jar": "resources/scrcpy/scrcpy-server.jar",
       "resources/assets-manifest.json": "resources/assets-manifest.json",
       "resources/runtime-manifest.json": "resources/runtime-manifest.json",
-      "resources/mash-cv-code/": "resources/mash-cv-code/"
+      "resources/mash-cv-code/": "resources/mash-cv-code/",
+      "../LICENSE": "licenses/LICENSE",
+      "../THIRD_PARTY_NOTICES": "licenses/THIRD_PARTY_NOTICES",
+      "../public/font-licenses/": "licenses/fonts/"
     },
-    "createUpdaterArtifacts": true
+    "createUpdaterArtifacts": false
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEVGODc4MTM2NzI2OTM1NDQKUldSRU5XbHlOb0dINzFpNWk5TnBIQUJzKzN5YXBkZU51VEhLUksyTzg3N2hDOUljSTZVRTcwZ0YK",
-      "endpoints": [
-        "https://mash.xiaotongx.com/mash/releases/stable/latest.json"
-      ]
+      "pubkey": "",
+      "endpoints": []
     }
-  }
+  },
+  "mainBinaryName": "mash-community"
 }

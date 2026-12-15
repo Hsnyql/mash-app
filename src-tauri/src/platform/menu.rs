@@ -5,7 +5,7 @@ use tauri::Manager;
 
 const QUIT_MENU_ID: &str = "quit-mash";
 const CHECK_FOR_UPDATE_MENU_ID: &str = "check-for-update";
-const CHECK_FOR_UPDATE_EVENT: &str = "updater-check-requested";
+const CHECK_FOR_UPDATE_EVENT: &str = "community-releases-requested";
 const SELF_CHECK_MENU_ID: &str = "self-check";
 const SELF_CHECK_EVENT: &str = "self-check-requested";
 const RESOURCE_MANAGER_MENU_ID: &str = "resource-manager";
@@ -81,7 +81,7 @@ pub(crate) fn configure_app_menu(app: &tauri::App) -> tauri::Result<()> {
             &MenuItem::with_id(
                 handle,
                 CHECK_FOR_UPDATE_MENU_ID,
-                "Check for Update...",
+                "查看社区版更新…",
                 true,
                 None::<&str>,
             )?,
@@ -139,7 +139,7 @@ pub(crate) fn configure_app_menu(app: &tauri::App) -> tauri::Result<()> {
                     &MenuItem::with_id(
                         handle,
                         CHECK_FOR_UPDATE_MENU_ID,
-                        "Check for Update...",
+                        "查看社区版更新…",
                         true,
                         None::<&str>,
                     )?,

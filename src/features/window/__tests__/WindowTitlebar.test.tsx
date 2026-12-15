@@ -88,7 +88,7 @@ describe("WindowTitlebar", () => {
     ["重置设备分辨率…", "device-resolution-requested"],
     ["自检…", "self-check-requested"],
     ["资源管理…", "resource-manager-requested"],
-    ["检查更新…", "updater-check-requested"],
+    ["查看社区版更新…", "community-releases-requested"],
   ])("keeps the existing %s action", async (label, event) => {
     const user = userEvent.setup();
     renderWithTheme(<WindowTitlebar ready />);
@@ -102,8 +102,8 @@ describe("WindowTitlebar", () => {
     renderWithTheme(<WindowTitlebar ready={false} />);
     await user.click(await screen.findByRole("button", { name: "应用菜单" }));
     expect(await screen.findByRole("menuitem", { name: "自检…" })).toHaveAttribute("aria-disabled", "true");
-    await user.click(screen.getByRole("menuitem", { name: "关于 Mash" }));
-    expect(await screen.findByRole("dialog", { name: "关于 Mash" })).toHaveTextContent("版本 0.15.0");
+    await user.click(screen.getByRole("menuitem", { name: "关于 Mash Community" }));
+    expect(await screen.findByRole("dialog", { name: "关于 Mash Community" })).toHaveTextContent("版本 0.15.0");
   });
 
   it("omits custom controls for windows that retain native decorations", async () => {

@@ -4,7 +4,7 @@ import { Button, DropdownMenu, Text } from "@radix-ui/themes";
 import { Cross1Icon, HamburgerMenuIcon, MinusIcon, SquareIcon, CopyIcon } from "@radix-ui/react-icons";
 import { emit, invoke, listen, listenWindowResize } from "../../tauri";
 import type { WindowChrome, WindowChromeAction } from "../../types/windowChrome";
-import appIcon from "../../../src-tauri/icons/32x32.png";
+import appIcon from "../../../src-tauri/icons/community/32x32.png";
 
 export function WindowTitlebar({ ready }: { ready: boolean }) {
   const [chrome, setChrome] = useState<WindowChrome | null>(null);
@@ -79,8 +79,8 @@ export function WindowTitlebar({ ready }: { ready: boolean }) {
             <DropdownMenu.Item disabled={!ready} onSelect={() => run(() => emit("self-check-requested"))}>自检…</DropdownMenu.Item>
             <DropdownMenu.Item disabled={!ready} onSelect={() => run(() => emit("resource-manager-requested"))}>资源管理…</DropdownMenu.Item>
             <DropdownMenu.Separator />
-            <DropdownMenu.Item disabled={!ready} onSelect={() => run(() => emit("updater-check-requested"))}>检查更新…</DropdownMenu.Item>
-            <DropdownMenu.Item onSelect={() => setAboutOpen(true)}>关于 Mash</DropdownMenu.Item>
+            <DropdownMenu.Item disabled={!ready} onSelect={() => run(() => emit("community-releases-requested"))}>查看社区版更新…</DropdownMenu.Item>
+            <DropdownMenu.Item onSelect={() => setAboutOpen(true)}>关于 Mash Community</DropdownMenu.Item>
             <DropdownMenu.Separator />
             <DropdownMenu.Item onSelect={() => control("close")}>关闭窗口</DropdownMenu.Item>
           </DropdownMenu.Content>
@@ -95,7 +95,7 @@ export function WindowTitlebar({ ready }: { ready: boolean }) {
       </header>
       <Dialog.Root open={aboutOpen} onOpenChange={setAboutOpen}>
         <Dialog.Content maxWidth="360px">
-          <Dialog.Title>关于 Mash</Dialog.Title>
+          <Dialog.Title>关于 Mash Community</Dialog.Title>
           <Dialog.Description>版本 {chrome.version}</Dialog.Description>
           <Dialog.Actions mt="4"><Dialog.Close><Button>关闭</Button></Dialog.Close></Dialog.Actions>
         </Dialog.Content>

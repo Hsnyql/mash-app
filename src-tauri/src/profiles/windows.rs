@@ -247,7 +247,7 @@ fn focus(window: &WebviewWindow) -> tauri::Result<()> {
 
 fn title(profile: &Profile) -> String {
     let region = profile.server.label();
-    format!("Mash · {} · {region}", profile.name)
+    format!("Mash Community · {} · {region}", profile.name)
 }
 
 pub(crate) fn profile_changed(app: &ProfileApp) {

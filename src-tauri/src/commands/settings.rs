@@ -674,6 +674,9 @@ pub(crate) async fn check_application_update(
     if !crate::profiles::windows::is_account_window(webview.label()) {
         return Err("请从账号窗口检查应用更新".into());
     }
+    if webview.app_handle().config().identifier == crate::paths::COMMUNITY_ID {
+        return Err("社区版请前往 GitHub Releases 手动更新".into());
+    }
     let update = crate::platform::application_updater(&webview)
         .map_err(|error| error.to_string())?
         .check()
@@ -709,6 +712,9 @@ pub(crate) fn should_check_updates_today(
     app: crate::ProfileApp,
     today: String,
 ) -> Result<bool, String> {
+    if app.global().config().identifier == crate::paths::COMMUNITY_ID {
+        return Ok(false);
+    }
     Ok(load_last_update_check_date(&app)?.as_deref() != Some(today.as_str()))
 }
 

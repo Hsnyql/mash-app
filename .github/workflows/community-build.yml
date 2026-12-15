@@ -1,0 +1,83 @@
+name: Mash Community
+on:
+  push:
+    branches: [community]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: community-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.repository == 'Hsnyql/mash-app'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            platform: Windows-x64
+          - os: macos-15
+            platform: macOS-arm64
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: src-tauri -> target
+          shared-key: community-${{ matrix.platform }}
+      - name: Install frontend dependencies
+        run: |
+          corepack enable
+          corepack prepare pnpm@10.32.0 --activate
+          pnpm install --frozen-lockfile
+      - name: Prepare Windows ADB resources
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/windows/prepare-windows-adb.ps1
+      - name: Build Windows installer
+        if: runner.os == 'Windows'
+        run: pnpm tauri build --bundles nsis
+      - name: Build macOS disk image
+        if: runner.os == 'macOS'
+        run: |
+          test "$(uname -m)" = arm64
+          export PATH="/usr/bin:$PATH"
+          pnpm tauri build --bundles app,dmg
+          codesign --verify --deep --strict "src-tauri/target/release/bundle/macos/Mash Community.app"
+      - name: Name and checksum installer
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          version=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          mkdir -p out
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            installer=(src-tauri/target/release/bundle/nsis/*.exe)
+          else
+            installer=(src-tauri/target/release/bundle/dmg/*.dmg)
+          fi
+          test "${#installer[@]}" = 1
+          file="Mash-Community-${version}-${PLATFORM}.${installer[0]##*.}"
+          cp "${installer[0]}" "out/$file"
+          cd out
+          node -e 'const fs = require("fs"), name = process.argv[1]; console.log(require("crypto").createHash("sha256").update(fs.readFileSync(name)).digest("hex") + "  " + name)' "$file" > "$file.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Mash-Community-${{ matrix.platform }}
+          path: out/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30

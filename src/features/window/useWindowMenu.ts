@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { listen } from "../../tauri";
+import { listen, openExternalUrl } from "../../tauri";
 
 interface WindowMenuActions {
   checkForUpdates: (manual: boolean) => Promise<void>;
@@ -16,6 +16,9 @@ export function useWindowMenu({
 }: WindowMenuActions) {
   useEffect(() => {
     const subscriptions = [
+      listen("community-releases-requested", () => {
+        void openExternalUrl("https://github.com/Hsnyql/mash-app/releases").catch(console.error);
+      }),
       listen("updater-check-requested", () => void checkForUpdates(true)),
       listen("self-check-requested", () => void runSelfCheck()),
       listen("resource-manager-requested", openResourceManager),

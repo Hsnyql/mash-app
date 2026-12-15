@@ -1,8 +1,20 @@
-# Mash
+# Mash Community
+
+[下载社区版](https://github.com/Hsnyql/mash-app/releases) · [上游 Mash](https://github.com/ZaiZheTingDun/mash-app) · [功能说明](https://github.com/ZaiZheTingDun/mash-app/pull/222)
+
+这是 Hsnyql 维护的非官方测试版。基于 Mash v0.38.0，加入国服友情池百连、满仓清理和连续搓丸子。支持 Windows x64 和搭载 Apple 芯片的 Mac。
+
+**自动出售默认关闭。启用后会自动确认变还，无法撤销，也不会保留最后一张。请提前锁定想保留的卡。**
+
+社区版与上游版使用独立的安装位置和数据目录。首次启动需要安装 CV 运行时和资源。请在应用菜单中选择「查看社区版更新…」手动下载新版本。不要让两个版本同时操作同一台设备。
+
+推送到本仓库的 `community` 分支会触发双平台构建。工作流只生成安装包和校验文件，预发行版另行发布。
+
+## 上游项目说明
 
 基于 Tauri、Rust 和 React 的《Fate/Grand Order》自动化工具，通过 ADB 连接 Android 设备或模拟器，使用图像识别执行操作。
 
-[下载安装](https://docs.mash.xiaotongx.com/start/install/) · [使用文档](https://docs.mash.xiaotongx.com/) · [开发文档](docs/README.md) · [参与贡献](CONTRIBUTING.md)
+[上游版安装指南](https://docs.mash.xiaotongx.com/start/install/) · [使用文档](https://docs.mash.xiaotongx.com/) · [开发文档](docs/README.md) · [参与贡献](CONTRIBUTING.md)
 
 ## 功能
 
@@ -13,7 +25,7 @@
 
 ## 安装与使用
 
-支持 Windows x64 和 macOS Apple Silicon。前往[安装指南](https://docs.mash.xiaotongx.com/start/install/)下载对应版本。
+支持 Windows x64 和 macOS Apple Silicon。前往[社区版发布页](https://github.com/Hsnyql/mash-app/releases)下载对应版本。
 
 1. 启动 Android 设备或模拟器，开启 ADB 连接并运行 FGO。
 2. 在 Mash 中连接设备，按提示安装 CV 运行时和资源。
@@ -24,7 +36,7 @@
 需要 Node.js 22、Rust stable、`package.json` 指定的 pnpm，以及当前平台的 Tauri 构建依赖。环境配置与测试方式见[贡献指南](CONTRIBUTING.md)。
 
 ```bash
-git clone https://github.com/ZaiZheTingDun/mash-app.git
+git clone --branch community https://github.com/Hsnyql/mash-app.git
 cd mash-app
 pnpm install --frozen-lockfile
 pnpm tauri dev

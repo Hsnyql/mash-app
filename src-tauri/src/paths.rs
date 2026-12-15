@@ -41,7 +41,13 @@ fn dir_has_data(path: &Path, ignored_entries: &[&str]) -> bool {
     false
 }
 
+pub(crate) const COMMUNITY_ID: &str = "com.hsnyql.mash.community";
+
 pub(crate) fn legacy_app_data_candidates(current: &Path) -> Vec<PathBuf> {
+    // Both startup migration and storage cleanup use this list.
+    if current.file_name() == Some(std::ffi::OsStr::new(COMMUNITY_ID)) {
+        return Vec::new();
+    }
     let Some(parent) = current.parent() else {
         return Vec::new();
     };
