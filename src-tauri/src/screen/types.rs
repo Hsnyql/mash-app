@@ -961,6 +961,7 @@ pub enum Screen {
     BattleResultFriendRequest,
     /// Blocking dialog shown when the player has no free servant slots.
     ServantInventoryFull,
+    NetworkRetry,
     /// AP recovery dialog shown after tapping repeat when AP is insufficient.
     APRecovery,
     Unknown,
@@ -986,6 +987,7 @@ pub(super) const BATTLE_DETECTION_SCREENS: &[&str] = &[
     "BattleResultContinue",
     "BattleResultFriendRequest",
     "ServantInventoryFull",
+    "NetworkRetry",
     "APRecovery",
 ];
 
@@ -1011,6 +1013,7 @@ impl std::fmt::Display for Screen {
             Self::BattleResultContinue => write!(f, "BattleResultContinue"),
             Self::BattleResultFriendRequest => write!(f, "BattleResultFriendRequest"),
             Self::ServantInventoryFull => write!(f, "ServantInventoryFull"),
+            Self::NetworkRetry => write!(f, "NetworkRetry"),
             Self::APRecovery => write!(f, "APRecovery"),
             Self::Unknown => write!(f, "Unknown"),
         }
@@ -1043,6 +1046,7 @@ impl FromStr for Screen {
             "BattleResultContinue" => Self::BattleResultContinue,
             "BattleResultFriendRequest" => Self::BattleResultFriendRequest,
             "ServantInventoryFull" => Self::ServantInventoryFull,
+            "NetworkRetry" => Self::NetworkRetry,
             "APRecovery" => Self::APRecovery,
             _ => Self::Unknown,
         };
